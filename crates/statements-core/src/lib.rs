@@ -2,6 +2,7 @@
 //! Sheets tab. Used by the CLI and the web server.
 
 pub mod categories;
+pub mod fnb_pdf;
 pub mod google;
 pub mod googlesheet_csv;
 pub mod hash;

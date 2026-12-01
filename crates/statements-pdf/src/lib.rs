@@ -3,16 +3,18 @@
 //!
 //! The template is Typst source. It reads the statement from `/data.json` (see [`StatementData`])
 //! and may use the assets passed with it (e.g. `/logo.png`). [`DEFAULT_TEMPLATE`] is the built-in
-//! one, laid out for official use: who and what the statement is for, the period and selection,
-//! totals, a summary by type, and every row. [`BANK_TEMPLATE`] is laid out like a bank's.
+//! one, laid out like a bank's: the title, the header fields, a summary of the balances under
+//! them, maybe totals by category, and every row.
 //!
 //! Text the template's author types (title, header fields, footer) can use `{name}` variables
-//! ([`vars`]); [`build`] fills them in, so templates only lay out ready-made strings.
+//! ([`vars`]); [`build`] fills them in, so templates only lay out ready-made strings. How each
+//! piece of text and each block looks comes with it ([`TextStyle`], [`BlockStyle`]).
 //!
 //! A PDF can be passed as an asset too (e.g. `/letterhead.pdf`): the default template draws it
 //! behind the pages (see [`Letterhead`]).
 //!
-//! Fonts are Typst's bundled ones (Libertinus Serif, New Computer Modern, DejaVu Sans Mono).
+//! Fonts: Typst's bundled ones (Libertinus Serif, New Computer Modern, DejaVu Sans Mono) and
+//! Liberation Sans and Serif (`fonts/`, SIL Open Font License); a template picks one of [`FONTS`].
 
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -32,20 +34,6 @@ pub use data::*;
 
 /// The built-in statement template.
 pub const DEFAULT_TEMPLATE: &str = include_str!("statement.typ");
-/// A built-in template laid out like a bank's statement: the header fields beside a balance
-/// summary, then money out, money in and (with a starting balance) the balance on each row.
-pub const BANK_TEMPLATE: &str = include_str!("bank.typ");
-
-/// The built-in layouts: `(name, label)`.
-pub const LAYOUTS: [(&str, &str); 2] = [("standard", "Standard"), ("bank", "Bank style")];
-
-/// The Typst source of a built-in layout (`standard` for anything unknown).
-pub fn layout_source(layout: &str) -> &'static str {
-    match layout {
-        "bank" => BANK_TEMPLATE,
-        _ => DEFAULT_TEMPLATE,
-    }
-}
 
 /// A file the template can read, e.g. `("logo.png", bytes)`, at `/logo.png`.
 pub struct Asset {
@@ -177,8 +165,21 @@ fn messages(world: &StatementWorld, errors: &[SourceDiagnostic]) -> Vec<String> 
 }
 
 /// The fonts, parsed once.
-static FONTS: LazyLock<(LazyHash<FontBook>, Vec<Font>)> = LazyLock::new(|| {
+/// Fonts compiled in besides Typst's (see `fonts/README.md`).
+const EMBEDDED_FONTS: [&[u8]; 8] = [
+    include_bytes!("../fonts/LiberationSans-Regular.ttf"),
+    include_bytes!("../fonts/LiberationSans-Bold.ttf"),
+    include_bytes!("../fonts/LiberationSans-Italic.ttf"),
+    include_bytes!("../fonts/LiberationSans-BoldItalic.ttf"),
+    include_bytes!("../fonts/LiberationSerif-Regular.ttf"),
+    include_bytes!("../fonts/LiberationSerif-Bold.ttf"),
+    include_bytes!("../fonts/LiberationSerif-Italic.ttf"),
+    include_bytes!("../fonts/LiberationSerif-BoldItalic.ttf"),
+];
+
+static FONT_BOOK: LazyLock<(LazyHash<FontBook>, Vec<Font>)> = LazyLock::new(|| {
     let fonts: Vec<Font> = typst_assets::fonts()
+        .chain(EMBEDDED_FONTS)
         .flat_map(|data| Font::iter(Bytes::new(data)))
         .collect();
     (LazyHash::new(FontBook::from_fonts(&fonts)), fonts)
@@ -198,7 +199,7 @@ impl World for StatementWorld {
     }
 
     fn book(&self) -> &LazyHash<FontBook> {
-        &FONTS.0
+        &FONT_BOOK.0
     }
 
     fn main(&self) -> FileId {
@@ -224,7 +225,7 @@ impl World for StatementWorld {
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        FONTS.1.get(index).cloned()
+        FONT_BOOK.1.get(index).cloned()
     }
 
     fn today(&self, _offset: Option<typst::foundations::Duration>) -> Option<Datetime> {
@@ -234,3 +235,9 @@ impl World for StatementWorld {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a font family is available to templates (for tests).
+#[cfg(test)]
+fn has_font(family: &str) -> bool {
+    FONT_BOOK.0.contains_family(&family.to_lowercase())
+}

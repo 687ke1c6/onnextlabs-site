@@ -183,11 +183,6 @@ pub fn kind(text: &str) -> Kind {
     other.map_or(Kind::Unknown, Kind::OtherVersion)
 }
 
-/// The text of a PDF, page by page as the bank laid it out.
-pub fn text(pdf: &[u8]) -> Result<String> {
-    pdf_extract::extract_text_from_mem(pdf).context("reading the PDF's text")
-}
-
 /// Lines of the page header and footer, repeated on every page.
 fn is_page_furniture(line: &str) -> bool {
     const STARTS: &[&str] = &[

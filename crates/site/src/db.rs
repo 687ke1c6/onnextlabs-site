@@ -300,7 +300,38 @@ fn first_column(row: Vec<Value>) -> Result<Value> {
 /// long as the pool).
 #[cfg(test)]
 pub async fn test_db() -> Db {
-    let pool = SqlitePoolOptions::new()
+    let pool = test_pool().await;
+    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+    Db::from_pool(pool)
+}
+
+/// A fresh in-memory database with only the migrations before `version` applied, and its pool
+/// for [`migrate_rest`]: to test a migration on rows stored the way it found them.
+#[cfg(test)]
+pub async fn test_db_before(version: i64) -> (Db, SqlitePool) {
+    let pool = test_pool().await;
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.migrations = std::borrow::Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < version)
+            .cloned()
+            .collect(),
+    );
+    migrator.run(&pool).await.unwrap();
+    (Db::from_pool(pool.clone()), pool)
+}
+
+/// Applies the migrations a [`test_db_before`] database doesn't have yet.
+#[cfg(test)]
+pub async fn migrate_rest(pool: &SqlitePool) {
+    sqlx::migrate!("../../migrations").run(pool).await.unwrap();
+}
+
+#[cfg(test)]
+async fn test_pool() -> SqlitePool {
+    SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::from_str("sqlite::memory:")
@@ -308,7 +339,5 @@ pub async fn test_db() -> Db {
                 .foreign_keys(true),
         )
         .await
-        .unwrap();
-    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
-    Db::from_pool(pool)
+        .unwrap()
 }

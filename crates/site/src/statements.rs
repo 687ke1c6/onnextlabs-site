@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use statements_core::{
     categories::{categorise, CategoryRule},
+    id::{amount_cents, format_cents},
     row::applied_month,
     statement::{self, Format, IdCheck, Statement, Transaction},
 };
@@ -45,7 +46,7 @@ use crate::statement_exclusions::{account_exclusions, take_excluded, Exclusion};
 use crate::{
     api::{bad_request, db_error, error, not_found},
     auth::CurrentUser,
-    db, documents,
+    db, documents, filter_sql,
     orgs::Org,
     params,
     rbac::{self, Permission},
@@ -134,6 +135,10 @@ pub fn routes(max_bytes: u64) -> Router<Arc<AppState>> {
             get(all_transactions),
         )
         .route(
+            "/api/orgs/{org}/statement-transactions/query",
+            post(query_transactions),
+        )
+        .route(
             "/api/orgs/{org}/statement-accounts/{id}/rules",
             get(get_rules).put(put_rules),
         )
@@ -218,8 +223,8 @@ async fn read_picks(
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
         return Ok(Picks::new());
     };
-    let wanted: HashMap<String, Option<String>> =
-        serde_json::from_str(raw).map_err(|_| bad_request("The chosen categories couldn't be read."))?;
+    let wanted: HashMap<String, Option<String>> = serde_json::from_str(raw)
+        .map_err(|_| bad_request("The chosen categories couldn't be read."))?;
     let ids: HashSet<i64> = st.transactions.iter().map(|t| t.id).collect();
     let mut picks = Picks::new();
     for (key, name) in wanted {
@@ -405,12 +410,17 @@ struct Preview {
     existing_document: Option<ExistingDocument>,
 }
 
+/// A parsed row's amount in cents. Its id was made from them, so the amount was checked then.
+fn cents_of(t: &Transaction) -> i64 {
+    amount_cents(&t.amount).expect("checked when the row got its id")
+}
+
 /// A line of the file an upload exclusion leaves out.
 #[derive(Serialize)]
 struct ExcludedRow {
     txn_id: i64,
     date: String,
-    amount: String,
+    amount_cents: i64,
     description: String,
     currency: String,
     /// Saved before the exclusion existed: it stays until deleted (from Uploads › Upload exclusions).
@@ -421,7 +431,7 @@ struct ExcludedRow {
 struct PreviewRow {
     txn_id: i64,
     date: String,
-    amount: String,
+    amount_cents: i64,
     description: String,
     currency: String,
     /// The type the row will have once saved: a stored hand-set type stays; otherwise the
@@ -491,7 +501,7 @@ async fn preview(
                 PreviewRow {
                     txn_id: t.id,
                     date: t.date.clone(),
-                    amount: t.amount.clone(),
+                    amount_cents: cents_of(t),
                     description: t.description.clone(),
                     currency: t.currency.clone(),
                     category,
@@ -506,7 +516,7 @@ async fn preview(
             .map(|t| ExcludedRow {
                 txn_id: t.id,
                 date: t.date.clone(),
-                amount: t.amount.clone(),
+                amount_cents: cents_of(t),
                 description: t.description.clone(),
                 currency: t.currency.clone(),
                 stored: stored.contains_key(&t.id),
@@ -696,7 +706,7 @@ async fn store(
 /// `(account, row id)` and linked to the upload in file order.
 ///
 /// An effective date in the file is stored; a row without one keeps any it has. A PDF never
-/// changes the description or amount text of a row already saved (see `keep_text`). A row stays
+/// changes the description text of a row already saved (see `keep_text`). A row stays
 /// hand-added (deletable) only while no statement that isn't hand-added contains it.
 ///
 /// Types: a type picked in the preview (`picks`) is stored as hand-set; clearing one there
@@ -722,7 +732,8 @@ async fn store_with(
     let parsed = st.transactions.len() as i64;
 
     // A PDF's text is rebuilt to give the same ids as the bank's CSV export, but it can still read a little
-    // differently (runs of spaces, `-3.50` for `-3.5`): rows already saved keep their own text.
+    // differently (runs of spaces): rows already saved keep their own description. (The amount is the same
+    // cents either way: it's part of the id.)
     let keep_text = st.format.is_pdf();
 
     let mut batch = db::Batch::new();
@@ -754,12 +765,11 @@ async fn store_with(
             // Picked in the preview: stored as hand-set (or blank and not hand-set).
             Some(chosen) => batch.push(
                 "INSERT INTO statement_transactions
-                     (org_id, account_id, txn_id, date, amount, description, currency, type,
+                     (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
                       type_manual, effective_date, occurrence, hand_added)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (account_id, txn_id) DO UPDATE SET
                      date = excluded.date,
-                     amount = CASE WHEN ? THEN amount ELSE excluded.amount END,
                      description = CASE WHEN ? THEN description ELSE excluded.description END,
                      currency = excluded.currency,
                      type = excluded.type, type_manual = excluded.type_manual,
@@ -771,7 +781,7 @@ async fn store_with(
                     account_id,
                     t.id,
                     &t.date,
-                    &t.amount,
+                    cents_of(t),
                     &t.description,
                     &t.currency,
                     chosen.clone(),
@@ -780,18 +790,16 @@ async fn store_with(
                     t.occurrence,
                     t.hand_added,
                     keep_text,
-                    keep_text,
                 ],
             ),
             // From the rules: a hand-set type is never changed, and a blank never replaces one.
             None => batch.push(
                 "INSERT INTO statement_transactions
-                     (org_id, account_id, txn_id, date, amount, description, currency, type,
+                     (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
                       type_manual, effective_date, occurrence, hand_added)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                  ON CONFLICT (account_id, txn_id) DO UPDATE SET
                      date = excluded.date,
-                     amount = CASE WHEN ? THEN amount ELSE excluded.amount END,
                      description = CASE WHEN ? THEN description ELSE excluded.description END,
                      currency = excluded.currency,
                      type = CASE WHEN type_manual = 1 THEN type ELSE coalesce(excluded.type, type) END,
@@ -803,14 +811,13 @@ async fn store_with(
                     account_id,
                     t.id,
                     &t.date,
-                    &t.amount,
+                    cents_of(t),
                     &t.description,
                     &t.currency,
                     t.category.clone(),
                     t.effective_date.clone(),
                     t.occurrence,
                     t.hand_added,
-                    keep_text,
                     keep_text,
                 ],
             ),
@@ -888,7 +895,7 @@ macro_rules! select_upload {
 pub struct StoredTransaction {
     pub txn_id: i64,
     pub date: String,
-    pub amount: String,
+    pub amount_cents: i64,
     pub description: String,
     pub currency: String,
     #[serde(rename = "type")]
@@ -980,7 +987,7 @@ pub async fn upload_detail(db: &Db, org_id: i64, id: i64) -> Result<UploadDetail
         .map_err(db_error)?
         .ok_or_else(|| not_found("Statement not found."))?;
     let transactions = db::query_as(
-        "SELECT t.txn_id, t.date, t.amount, t.description, t.currency, t.type, t.effective_date,
+        "SELECT t.txn_id, t.date, t.amount_cents, t.description, t.currency, t.type, t.effective_date,
                 t.occurrence, t.split_of
          FROM statement_upload_transactions l
          JOIN statement_transactions t ON t.id = l.transaction_id
@@ -1004,7 +1011,7 @@ pub async fn split_rows_of(
     parents: &[i64],
 ) -> db::Result<Vec<StoredTransaction>> {
     db::query_as(
-        "SELECT txn_id, date, amount, description, currency, type, effective_date, occurrence,
+        "SELECT txn_id, date, amount_cents, description, currency, type, effective_date, occurrence,
                 split_of
          FROM statement_transactions
          WHERE account_id = ? AND split_of IN (SELECT value FROM json_each(?))
@@ -1028,7 +1035,7 @@ struct OrgTransaction {
     /// `month` column is.
     #[serde(skip_deserializing)]
     month: String,
-    amount: String,
+    amount_cents: i64,
     description: String,
     currency: String,
     #[serde(rename = "type")]
@@ -1048,6 +1055,10 @@ struct OrgTransaction {
     /// The most recent upload containing it (rows always belong to at least one).
     upload_id: Option<i64>,
     upload_filename: Option<String>,
+    /// The bank account's balance after this row, in cents, when the account has a starting
+    /// balance: over *all* its rows by transaction date, then the order they were stored (a
+    /// printed statement's order), so a filtered row still shows the account's true balance.
+    balance_cents: Option<i64>,
 }
 
 /// GET /api/orgs/{org}/statement-transactions?account= — every stored row in the org (or
@@ -1066,31 +1077,89 @@ async fn all_transactions(
     ))
 }
 
+#[derive(Deserialize)]
+struct RowsQuery {
+    account: i64,
+    /// The Statement grid's toggled quick filters, by group.
+    #[serde(default)]
+    filters: Vec<Vec<filter_sql::ToggledFilter>>,
+    /// Which date `day()` is in the filters.
+    #[serde(default)]
+    date_basis: statements_pdf::DateBasis,
+}
+
+/// POST /api/orgs/{org}/statement-transactions/query — `{account, filters, date_basis}`: the
+/// account's rows the toggled quick filters let through (all of them with none), newest first,
+/// each with the account's balance after it (worked out over all its rows, whatever the filters).
+async fn query_transactions(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath(slug): UrlPath<String>,
+    Json(q): Json<RowsQuery>,
+) -> Result<Json<Vec<OrgTransaction>>, Response> {
+    let org = rbac::authorize(&state.db, &user, &slug, Permission::ReadStatements).await?;
+    let account = statement_accounts::find(&state.db, org.id, q.account).await?;
+    let filter =
+        filter_sql::compile_toggled(&q.filters, filter_sql::Grid::Statement, q.date_basis)?;
+    Ok(Json(
+        org_transactions_where(&state.db, org.id, Some(account.id), filter.as_ref())
+            .await
+            .map_err(db_error)?,
+    ))
+}
+
 async fn org_transactions(
     db: &Db,
     org_id: i64,
     account: Option<i64>,
 ) -> db::Result<Vec<OrgTransaction>> {
-    db::query_as(
-        "SELECT t.id, t.txn_id, t.account_id, t.date, t.amount, t.description, t.currency, t.type,
+    org_transactions_where(db, org_id, account, None).await
+}
+
+/// The rows (of the org, or one account) `filter` (Statement fields, over `t`) lets through.
+async fn org_transactions_where(
+    db: &Db,
+    org_id: i64,
+    account: Option<i64>,
+    filter: Option<&filter_sql::Compiled>,
+) -> db::Result<Vec<OrgTransaction>> {
+    // The balance after a row = the starting balance + every row up to and including it − every
+    // row dated before the starting date (rows before it work backwards from it). NULL without one.
+    // Filters apply after, so a filtered row still has the account's true balance. ?1 the org, ?2
+    // the account; the filter's values follow.
+    let mut q = db::query_as(db::Trusted(format!(
+        "WITH ledger AS (
+             SELECT t.id,
+                    a.opening_balance_cents
+                    + sum(t.amount_cents) OVER (PARTITION BY t.account_id ORDER BY t.date, t.id
+                                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+                    - sum(CASE WHEN t.date < a.opening_balance_date THEN t.amount_cents ELSE 0 END)
+                          OVER (PARTITION BY t.account_id) AS balance_cents
+             FROM statement_transactions t JOIN statement_accounts a ON a.id = t.account_id
+             WHERE t.org_id = ?1 AND (?2 IS NULL OR t.account_id = ?2)
+         )
+         SELECT t.id, t.txn_id, t.account_id, t.date, t.amount_cents, t.description, t.currency, t.type,
                 t.type_manual, t.effective_date, t.split_of, t.hand_added,
                 (SELECT count(*) FROM statement_transactions s
                  WHERE s.account_id = t.account_id AND s.split_of = t.txn_id) AS split_rows,
                 (SELECT count(*) FROM statement_transaction_documents d WHERE d.transaction_id = t.id)
                     AS attachments,
-                t.updated_at, u.id AS upload_id, u.filename AS upload_filename
+                t.updated_at, u.id AS upload_id, u.filename AS upload_filename, l.balance_cents
          FROM statement_transactions t
+         JOIN ledger l ON l.id = t.id
          LEFT JOIN statement_uploads u ON u.id = (
              SELECT max(l.upload_id) FROM statement_upload_transactions l
              WHERE l.transaction_id = t.id)
-         WHERE t.org_id = ?1 AND (?2 IS NULL OR t.account_id = ?2)
+         WHERE {}
          ORDER BY t.date DESC, t.id DESC",
-    )
+        filter.map_or_else(|| "1".to_string(), |f| f.numbered_from(3))
+    )))
     .bind(org_id)
-    .bind(account)
-    .fetch_all(db)
-    .await
-    .map(|mut rows: Vec<OrgTransaction>| {
+    .bind(account);
+    for p in filter.map(|f| f.params.clone()).unwrap_or_default() {
+        q = q.bind(p);
+    }
+    q.fetch_all(db).await.map(|mut rows: Vec<OrgTransaction>| {
         for r in &mut rows {
             r.month = applied_month(&r.date, r.effective_date.as_deref());
         }
@@ -1386,7 +1455,7 @@ struct TypeChange {
     id: i64,
     date: String,
     description: String,
-    amount: String,
+    amount_cents: i64,
     currency: String,
     /// Its type now, and the type the rule gives it.
     from: Option<String>,
@@ -1400,7 +1469,7 @@ struct StoredRow {
     id: i64,
     date: String,
     description: String,
-    amount: String,
+    amount_cents: i64,
     currency: String,
     #[serde(rename = "type")]
     category: Option<String>,
@@ -1422,7 +1491,7 @@ async fn type_changes(
         ));
     }
     let rows: Vec<StoredRow> = db::query_as(
-        "SELECT id, date, description, amount, currency, type, type_manual
+        "SELECT id, date, description, amount_cents, currency, type, type_manual
          FROM statement_transactions WHERE account_id = ? AND type_manual = 0
          ORDER BY date DESC, id DESC",
     )
@@ -1448,7 +1517,7 @@ fn changes_for(
                 occurrence: 0,
                 date: r.date,
                 description: r.description,
-                amount: r.amount,
+                amount: format_cents(r.amount_cents),
                 currency: r.currency,
                 category: None,
                 effective_date: None,
@@ -1463,7 +1532,7 @@ fn changes_for(
                 id: r.id,
                 date: t.date,
                 description: t.description,
-                amount: t.amount,
+                amount_cents: r.amount_cents,
                 currency: t.currency,
                 from: r.category,
                 to,
@@ -2186,12 +2255,12 @@ mod tests {
 
         let rows = org_transactions(&db, org.id, Some(account)).await.unwrap();
         let by_desc = |d: &str| rows.iter().find(|r| r.description == d).unwrap();
-        let fee_at = |amount: &str| {
+        let fee_at = |cents: i64| {
             rows.iter()
-                .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount == amount)
+                .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount_cents == cents)
                 .unwrap()
         };
-        let fee = fee_at("-120.00");
+        let fee = fee_at(-12_000);
         assert_eq!(
             (fee.category.as_deref(), fee.type_manual),
             (Some("Fees"), true)
@@ -2202,7 +2271,7 @@ mod tests {
             (Some("MUNI"), false)
         );
         // The zeroed duplicate (its n8n `_` removed) has no type in the sheet, so the rule types it.
-        assert_eq!(fee_at("0.00").category.as_deref(), Some("MUNI"));
+        assert_eq!(fee_at(0).category.as_deref(), Some("MUNI"));
 
         let bond = by_desc("REGISTERED DC DEBIT HOME LOAN DC   0000001       280201");
         assert_eq!(bond.effective_date.as_deref(), Some("2028-01-31"));
@@ -2226,7 +2295,7 @@ mod tests {
         let rows = org_transactions(&db, org.id, Some(account)).await.unwrap();
         let fee = rows
             .iter()
-            .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount == "-120.00")
+            .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount_cents == -12_000)
             .unwrap();
         let rent = rows.iter().find(|r| r.description == "Split rent").unwrap();
         crate::statement_types::set_type(&db, org.id, fee.id, Some("RENT"))
@@ -2277,18 +2346,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pdf_statement_keeps_the_saved_text_of_rows_already_saved() {
+    async fn a_pdf_statement_keeps_the_saved_description_of_rows_already_saved() {
         let (db, org, user) = test_db().await;
         let account = test_account(&db, org.id, "").await;
         let st = save_sheet(&db, &org, user, account, &[], Picks::new()).await;
         let before = org_transactions(&db, org.id, Some(account)).await.unwrap();
 
-        // The same rows (same ids) as a PDF reads them: other text, one new row.
+        // The same rows (same ids, so the same cents) as a PDF reads them: other description text,
+        // the amount written another way, one new row.
         let mut pdf = st.clone();
         pdf.format = Format::SbPdf2026_01;
         for t in &mut pdf.transactions {
             t.description = format!("{}  (as the PDF reads it)", t.description);
-            t.amount = format!("{}0", t.amount);
+            t.amount = format!("{} ", t.amount);
         }
         let mut new = pdf.transactions[0].clone();
         new.id = 999;
@@ -2312,9 +2382,91 @@ mod tests {
         assert_eq!(after.len(), before.len() + 1);
         for b in &before {
             let a = after.iter().find(|r| r.id == b.id).unwrap();
-            assert_eq!((&a.description, &a.amount), (&b.description, &b.amount));
+            assert_eq!(
+                (&a.description, a.amount_cents),
+                (&b.description, b.amount_cents)
+            );
         }
         assert!(after.iter().any(|r| r.description == "NEW FROM THE PDF"));
+    }
+
+    #[tokio::test]
+    async fn rows_carry_the_account_balance_after_them() {
+        let (db, org, _) = test_db().await;
+        let main = test_account(&db, org.id, "1").await;
+        let other = test_account(&db, org.id, "2").await;
+        // R100.00 at the start of 4 Oct; rows either side, two on one day (in the order stored).
+        db::query("UPDATE statement_accounts SET opening_balance_cents = 10000, opening_balance_date = '2026-10-04' WHERE id = ?")
+            .bind(main)
+            .execute(&db)
+            .await
+            .unwrap();
+        db::query(
+            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount_cents, description, currency)
+             VALUES (?1, ?2, 1, '2026-10-01', 5000, 'in before', 'ZAR'),
+                    (?1, ?2, 2, '2026-10-04', -1000, 'first on the day', 'ZAR'),
+                    (?1, ?2, 3, '2026-10-10', 20000, 'later', 'ZAR'),
+                    (?1, ?2, 4, '2026-10-04', -500, 'second on the day', 'ZAR'),
+                    (?1, ?3, 5, '2026-10-05', 999, 'other account', 'ZAR')",
+        )
+        .bind(org.id)
+        .bind(main)
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+        let balances = |rows: Vec<OrgTransaction>| {
+            rows.into_iter()
+                .map(|r| (r.description, r.balance_cents))
+                .collect::<Vec<_>>()
+        };
+        // Newest first, as sent. The 1 Oct row leaves the 100.00 that 4 Oct starts with.
+        assert_eq!(
+            balances(org_transactions(&db, org.id, Some(main)).await.unwrap()),
+            [
+                ("later".to_string(), Some(28_500)),
+                ("second on the day".to_string(), Some(8_500)),
+                ("first on the day".to_string(), Some(9_000)),
+                ("in before".to_string(), Some(10_000)),
+            ]
+        );
+        // The row details drawer shows the same balance for every row.
+        for r in org_transactions(&db, org.id, None).await.unwrap() {
+            assert_eq!(
+                crate::statement_rows::balance_after(&db, r.id)
+                    .await
+                    .unwrap(),
+                r.balance_cents,
+                "{}",
+                r.description
+            );
+        }
+        // A quick filter picks rows; their balances are still the account's.
+        let f = filter_sql::combine(vec![vec![filter_sql::compile(
+            "amount < 0 OR description LIKE '%before%'",
+            &filter_sql::STATEMENT,
+            statements_pdf::DateBasis::Transaction,
+        )
+        .unwrap()]]);
+        assert_eq!(
+            balances(
+                org_transactions_where(&db, org.id, Some(main), f.as_ref())
+                    .await
+                    .unwrap()
+            ),
+            [
+                ("second on the day".to_string(), Some(8_500)),
+                ("first on the day".to_string(), Some(9_000)),
+                ("in before".to_string(), Some(10_000)),
+            ]
+        );
+        // No starting balance: none; and each account's rows only count towards its own.
+        assert_eq!(
+            balances(org_transactions(&db, org.id, None).await.unwrap())
+                .into_iter()
+                .find(|(d, _)| d == "other account"),
+            Some(("other account".to_string(), None))
+        );
     }
 
     #[tokio::test]

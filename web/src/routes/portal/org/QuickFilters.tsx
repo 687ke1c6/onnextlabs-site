@@ -1,84 +1,66 @@
-import { createEffect, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { createEffect, createResource, createSignal, For, on, onCleanup, Show, untrack } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
+import { Link, useSearch } from "@tanstack/solid-router";
+import ArrowLeft from "lucide-solid/icons/arrow-left";
 import ArrowDown from "lucide-solid/icons/arrow-down";
 import ArrowUp from "lucide-solid/icons/arrow-up";
-import CalendarRange from "lucide-solid/icons/calendar-range";
 import Loader2 from "lucide-solid/icons/loader-circle";
 import Plus from "lucide-solid/icons/plus";
 import X from "lucide-solid/icons/x";
 import { Button } from "~/components/ui/button";
 import { can } from "~/lib/orgs";
-import { type FilterGroup, fetchFilterGroups, type QuickFilter, saveFilterGroups } from "~/lib/quickFilters";
-import { fetchTypes } from "~/lib/statements";
+import {
+  checkFilter,
+  fetchFilterFields,
+  fetchFilterGroups,
+  type FilterCheck,
+  type FilterGroup,
+  type Grid,
+  saveFilterGroups,
+} from "~/lib/quickFilters";
+import { type Account, dateBasis } from "~/lib/statements";
 import { cn, settled } from "~/lib/utils";
 import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
-import { StatementsShell } from "~/routes/portal/org/StatementsShell";
+import { type AccountState, StatementsShell } from "~/routes/portal/org/StatementsShell";
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
-const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-/** A filter as edited: amounts and texts as typed. */
-type DraftFilter = {
-  key: number;
-  name: string;
-  date_from: string;
-  date_to: string;
-  types: string[];
-  /** One per line. */
-  contains: string;
-  min: string;
-  max: string;
-};
-type DraftGroup = {
-  key: number;
-  name: string;
-  kind: FilterGroup["kind"];
-  start_month: number;
-  start_day: number;
-  filters: DraftFilter[];
-};
+type DraftFilter = { key: number; name: string; expression: string };
+type DraftGroup = { key: number; name: string; filters: DraftFilter[] };
 
 let nextKey = 0;
-const blankFilter = (): DraftFilter => ({ key: ++nextKey, name: "", date_from: "", date_to: "", types: [], contains: "", min: "", max: "" });
+const blankFilter = (): DraftFilter => ({ key: ++nextKey, name: "", expression: "" });
 const toDraft = (g: FilterGroup): DraftGroup => ({
   key: ++nextKey,
   name: g.name,
-  kind: g.kind,
-  start_month: g.start_month ?? 3,
-  start_day: g.start_day ?? 1,
-  filters: g.filters.map((f) => ({
-    key: ++nextKey,
-    name: f.name,
-    date_from: f.date_from ?? "",
-    date_to: f.date_to ?? "",
-    types: [...f.types],
-    contains: f.contains.join("\n"),
-    min: f.min_amount === null ? "" : String(f.min_amount),
-    max: f.max_amount === null ? "" : String(f.max_amount),
-  })),
+  filters: g.filters.map((f) => ({ key: ++nextKey, name: f.name, expression: f.expression })),
 });
-const amount = (s: string) => (s.trim() === "" ? null : Number(s.replace(/,/g, "")));
-const toGroup = (d: DraftGroup): FilterGroup => ({
+const toGroup = (grid: Grid) => (d: DraftGroup): FilterGroup => ({
   name: d.name,
-  kind: d.kind,
-  start_month: d.kind === "yearly" ? d.start_month : null,
-  start_day: d.kind === "yearly" ? d.start_day : null,
-  filters:
-    d.kind === "yearly"
-      ? []
-      : d.filters.map(
-          (f): QuickFilter => ({
-            name: f.name,
-            date_from: f.date_from || null,
-            date_to: f.date_to || null,
-            types: f.types,
-            contains: f.contains.split("\n").filter((l) => l.trim() !== ""),
-            min_amount: amount(f.min),
-            max_amount: amount(f.max),
-          }),
-        ),
+  grid,
+  filters: d.filters.map((f) => ({ name: f.name, expression: f.expression })),
 });
+
+const GRIDS: Record<Grid, { label: string; tab: string; what: string; intro: string }> = {
+  statement: {
+    label: "Statement grid",
+    tab: "Statement",
+    what: "rows",
+    intro:
+      "They pick rows, e.g. type IN ('RENT', 'UTILITIES'), description LIKE '%uber%' or day() >= '2025-03-01' AND day() < '2026-03-01'. day() is a row's date, or its effective date when the grid's Effective dates switch is on.",
+  },
+  summary: {
+    label: "Summary grid",
+    tab: "Summary",
+    what: "months",
+    intro: "They pick months, e.g. month >= '2025-03' AND month < '2026-03', or closing < 0.",
+  },
+};
+const EXAMPLES: Record<Grid, string> = {
+  statement: "e.g. type IN ('RENT', 'UTILITIES') AND day() >= '2025-03-01'",
+  summary: "e.g. month >= '2025-03' AND closing < 0",
+};
 
 const fieldClass =
   "h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
@@ -113,19 +95,85 @@ function MoveButtons(props: { index: number; count: number; disabled: boolean; l
   );
 }
 
-function FiltersEditor() {
+/**
+ * Whether an expression can be used, checked on the server as it's typed (after a pause): how
+ * many of the bank account's rows (or months) it matches, or what's wrong and where.
+ */
+function ExpressionCheck(props: { expression: string; grid: Grid; account: Account | null | undefined }) {
+  const org = useOrg();
+  const [basis] = dateBasis(org.slug);
+  const [result, setResult] = createSignal<FilterCheck | null>(null);
+  const [failed, setFailed] = createSignal<string | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let run = 0;
+  createEffect(
+    on(
+      () => [props.expression.trim(), props.grid, props.account?.id, basis()] as const,
+      ([expression, grid, account, date_basis]) => {
+        clearTimeout(timer);
+        setFailed(null);
+        if (!expression || account === undefined) {
+          setResult(null);
+          return;
+        }
+        const mine = ++run;
+        timer = setTimeout(async () => {
+          try {
+            const r = await checkFilter(org.slug, account, { expression, grid, date_basis });
+            if (mine === run) setResult(r);
+          } catch (e) {
+            if (mine === run) setFailed(errorText(e, "Couldn't check it."));
+          }
+        }, 400);
+      },
+    ),
+  );
+  onCleanup(() => clearTimeout(timer));
+  const what = () => GRIDS[props.grid].what;
+  return (
+    <p class="min-h-4 text-xs">
+      <Show when={failed()}>
+        <span class="text-red-500">{failed()}</span>
+      </Show>
+      <Show when={!failed() && result()}>
+        {(r) => {
+          const check = r();
+          return check.valid ? (
+            <span class="text-muted-foreground">
+              Matches {check.matches.toLocaleString()} of {check.total.toLocaleString()} {what()}
+              {props.account ? ` in ${props.account.name}` : ""}.
+            </span>
+          ) : (
+            <span class="text-red-500">
+              {check.error.message}
+              {check.error.line !== null ? ` (line ${check.error.line}, column ${check.error.column})` : ""}
+            </span>
+          );
+        }}
+      </Show>
+    </p>
+  );
+}
+
+/** The quick filters of one grid (opened from its "⋯" menu). The other grid's are kept as they are. */
+function FiltersEditor(props: { state: AccountState; grid: Grid }) {
   const org = useOrg();
   const editable = () => can(org, "write-statements");
   const [loaded] = createResource(() => org.slug, fetchFilterGroups);
-  const [types] = createResource(() => org.slug, fetchTypes);
-  const typeNames = () => (settled(types) ?? []).map((t) => t.name);
+  const [fields] = createResource(fetchFilterFields);
 
+  const grid = props.grid;
+  const info = GRIDS[grid];
   // A store, so typing changes fields in place (inputs keep focus).
   const [groups, setGroups] = createStore<DraftGroup[]>([]);
+  // The other grid's groups: saved back unchanged (saving replaces every group).
+  const [others, setOthers] = createSignal<FilterGroup[]>([]);
   const [saved, setSaved] = createSignal("[]");
   const reset = (list: FilterGroup[]) => {
-    setGroups(reconcile(list.map(toDraft)));
-    setSaved(JSON.stringify(list.map(toDraft).map(toGroup)));
+    const mine = list.filter((g) => g.grid === grid);
+    setGroups(reconcile(mine.map(toDraft)));
+    setOthers(list.filter((g) => g.grid !== grid));
+    setSaved(JSON.stringify(mine));
   };
   // The saved groups, once: later refreshes don't overwrite edits.
   const [ready, setReady] = createSignal(false);
@@ -137,7 +185,7 @@ function FiltersEditor() {
     }
   });
   // Read through the store (not `unwrap`), so every field is tracked and edits re-check this.
-  const current = () => JSON.stringify(groups.map(toGroup));
+  const current = () => JSON.stringify(groups.map(toGroup(grid)));
   const dirty = () => current() !== saved();
 
   const [saving, setSaving] = createSignal(false);
@@ -149,7 +197,9 @@ function FiltersEditor() {
     setError(null);
     setNotice(null);
     try {
-      reset(await saveFilterGroups(org.slug, groups.map(toGroup)));
+      const mine = groups.map(toGroup(grid));
+      // The Statement grid's groups first, as they were.
+      reset(await saveFilterGroups(org.slug, grid === "statement" ? [...mine, ...others()] : [...others(), ...mine]));
       setNotice("Saved.");
     } catch (e) {
       setError(errorText(e, "Couldn't save the quick filters."));
@@ -158,15 +208,64 @@ function FiltersEditor() {
     }
   };
 
-  const addGroup = (g: Partial<DraftGroup> = {}) =>
-    setGroups(groups.length, { key: ++nextKey, name: "", kind: "filters", start_month: 3, start_day: 1, filters: [blankFilter()], ...g });
+  const addGroup = () => setGroups(groups.length, { key: ++nextKey, name: "", filters: [blankFilter()] });
+
+  // Field names are inserted where the cursor was in the last expression used.
+  let target: { el: HTMLTextAreaElement; set: (v: string) => void } | null = null;
+  const insert = (text: string) => {
+    if (!target || !editable()) return;
+    const { el, set } = target;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? start;
+    set(el.value.slice(0, start) + text + el.value.slice(end));
+    queueMicrotask(() => {
+      el.focus();
+      el.setSelectionRange(start + text.length, start + text.length);
+    });
+  };
+
+  const FieldList = (p: { title: string; items: { name: string; about: string }[] }) => (
+    <div>
+      <h3 class="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">{p.title}</h3>
+      <ul class="flex flex-col">
+        <For each={p.items}>
+          {(f) => (
+            <li>
+              <button
+                type="button"
+                disabled={!editable()}
+                // Keep the expression's cursor: don't take focus on mousedown.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => insert(f.name)}
+                title={f.about}
+                class="w-full rounded-md px-2 py-1 text-left hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+              >
+                <code class="text-xs">{f.name}</code>
+                <span class="block text-xs text-muted-foreground">{f.about}</span>
+              </button>
+            </li>
+          )}
+        </For>
+      </ul>
+    </div>
+  );
 
   return (
     <div class="mt-6 flex flex-col gap-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <Link
+          to={grid === "summary" ? "/portal/$org/statements/summary" : "/portal/$org/statements"}
+          params={{ org: org.slug }}
+          class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft size={16} /> {info.tab}
+        </Link>
+        <span class="text-muted-foreground">/</span>
+        <h2 class="text-base font-semibold">Quick filters for the {info.label}</h2>
+      </div>
       <p class="max-w-3xl text-sm text-muted-foreground">
-        Quick filters appear as toggles above the statement grid, for every bank account. Toggled filters in the same group show rows matching
-        any of them; toggled filters in different groups show rows matching all the groups. Dates are compared with a row's transaction
-        date, or with its effective date where it has one when the grid's Effective dates switch is on.
+        Toggles in the {info.label}'s "⋯" menu, for every bank account. Each is a SQLite expression, like a WHERE clause. {info.intro}{" "}
+        Toggled filters in a group show what matches any of them; in different groups, what matches all the groups.
       </p>
 
       <Show when={loaded.error}>
@@ -177,145 +276,157 @@ function FiltersEditor() {
       </Show>
 
       <Show when={ready()}>
-        <Show
-          when={groups.length > 0}
-          fallback={
-            <div class="rounded-xl border border-dashed border-border px-6 py-10 text-center">
-              <p class="text-sm text-muted-foreground">No quick filters yet.</p>
-              <Show when={editable()}>
-                <div class="mt-4 flex flex-wrap justify-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => addGroup({ name: "Tax year", kind: "yearly", start_month: 3, start_day: 1, filters: [] })}>
-                    <CalendarRange size={16} /> Tax years (from 1 March)
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => addGroup()}>
-                    <Plus size={16} /> A group of filters
-                  </Button>
-                </div>
-              </Show>
-            </div>
-          }
-        >
-          <ol class="flex flex-col gap-4">
-            <For each={groups}>
-              {(g, gi) => (
-                <li class="rounded-xl border border-border p-4">
-                  <div class="flex flex-wrap items-end gap-3">
-                    <label class="flex min-w-48 flex-1 flex-col gap-1">
-                      <span class="text-xs text-muted-foreground">Group</span>
-                      <input
-                        class={fieldClass}
-                        placeholder="e.g. Tax year, Household"
-                        value={g.name}
-                        disabled={!editable()}
-                        onInput={(e) => setGroups(gi(), "name", e.currentTarget.value)}
-                      />
-                    </label>
-                    <label class="flex w-48 flex-col gap-1">
-                      <span class="text-xs text-muted-foreground">Kind</span>
-                      <select
-                        class={fieldClass}
-                        value={g.kind}
-                        disabled={!editable()}
-                        onChange={(e) => {
-                          const kind = e.currentTarget.value as DraftGroup["kind"];
-                          setGroups(gi(), { kind, filters: kind === "filters" && g.filters.length === 0 ? [blankFilter()] : g.filters });
-                        }}
-                      >
-                        <option value="filters">Filters</option>
-                        <option value="yearly">Yearly periods</option>
-                      </select>
-                    </label>
-                    <Show when={editable()}>
-                      <div class="flex items-center">
-                        <MoveButtons
-                          index={gi()}
-                          count={groups.length}
-                          disabled={saving()}
-                          label="group"
-                          onMove={(by) => setGroups((all) => moved(all, gi(), by))}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setGroups((all) => all.filter((x) => x.key !== g.key))}
-                          class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-red-500"
-                          aria-label="Remove group"
-                          title="Remove group"
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-                    </Show>
-                  </div>
-
-                  <Show when={g.kind === "yearly"}>
-                    <div class="mt-3 flex flex-wrap items-end gap-3">
-                      <label class="flex w-24 flex-col gap-1">
-                        <span class="text-xs text-muted-foreground">Starts on day</span>
-                        <input
-                          type="number"
-                          min="1"
-                          max="28"
-                          class={fieldClass}
-                          value={g.start_day}
-                          disabled={!editable()}
-                          onInput={(e) => setGroups(gi(), "start_day", Number(e.currentTarget.value))}
-                        />
-                      </label>
-                      <label class="flex w-40 flex-col gap-1">
-                        <span class="text-xs text-muted-foreground">of</span>
-                        <select
-                          class={fieldClass}
-                          value={g.start_month}
-                          disabled={!editable()}
-                          onChange={(e) => setGroups(gi(), "start_month", Number(e.currentTarget.value))}
-                        >
-                          <For each={MONTHS}>{(m, i) => <option value={i() + 1}>{m}</option>}</For>
-                        </select>
-                      </label>
-                      <p class="pb-2 text-sm text-muted-foreground">One toggle per year that has rows, e.g. {yearExample(g)}.</p>
+        <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17rem]">
+          <div class="flex min-w-0 flex-col gap-4">
+            <Show
+              when={groups.length > 0}
+              fallback={
+                <div class="rounded-xl border border-dashed border-border px-6 py-10 text-center">
+                  <p class="text-sm text-muted-foreground">No quick filters yet.</p>
+                  <Show when={editable()}>
+                    <div class="mt-4 flex flex-wrap justify-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => addGroup()}>
+                        <Plus size={16} /> Add a group
+                      </Button>
                     </div>
                   </Show>
-
-                  <Show when={g.kind === "filters"}>
-                    <ol class="mt-3 flex flex-col gap-3">
-                      <For each={g.filters}>
-                        {(f, fi) => (
-                          <FilterCard
-                            filter={f}
-                            index={fi()}
-                            count={g.filters.length}
-                            types={typeNames()}
-                            editable={editable()}
-                            disabled={saving()}
-                            onChange={(patch) => setGroups(gi(), "filters", fi(), patch)}
-                            onMove={(by) => setGroups(gi(), "filters", (all) => moved(all, fi(), by))}
-                            onRemove={() => setGroups(gi(), "filters", (all) => all.filter((x) => x.key !== f.key))}
+                </div>
+              }
+            >
+              <ol class="flex flex-col gap-4">
+                <For each={groups}>
+                  {(g, gi) => (
+                    <li class="rounded-xl border border-border p-4">
+                      <div class="flex flex-wrap items-end gap-3">
+                        <label class="flex min-w-48 flex-1 flex-col gap-1">
+                          <span class="text-xs text-muted-foreground">Group</span>
+                          <input
+                            class={fieldClass}
+                            placeholder="e.g. Tax year, Household"
+                            value={g.name}
+                            disabled={!editable()}
+                            onInput={(e) => setGroups(gi(), "name", e.currentTarget.value)}
                           />
-                        )}
-                      </For>
-                    </ol>
-                    <Show when={editable()}>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        class="mt-2"
-                        onClick={() => setGroups(gi(), "filters", g.filters.length, blankFilter())}
-                        disabled={g.filters.length >= 50}
-                      >
-                        <Plus size={14} /> Add filter
-                      </Button>
-                    </Show>
-                  </Show>
-                </li>
+                        </label>
+                        <Show when={editable()}>
+                          <div class="flex items-center">
+                            <MoveButtons
+                              index={gi()}
+                              count={groups.length}
+                              disabled={saving()}
+                              label="group"
+                              onMove={(by) => setGroups((all) => moved(all, gi(), by))}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setGroups((all) => all.filter((x) => x.key !== g.key))}
+                              class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-red-500"
+                              aria-label="Remove group"
+                              title="Remove group"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        </Show>
+                      </div>
+
+                      <ol class="mt-3 flex flex-col gap-3">
+                        <For each={g.filters}>
+                          {(f, fi) => {
+                            const set = (expression: string) => setGroups(gi(), "filters", fi(), "expression", expression);
+                            return (
+                              <li class="flex flex-col gap-1 rounded-lg bg-secondary/20 p-3">
+                                <div class="flex flex-wrap items-start gap-2">
+                                  <input
+                                    class={cn(fieldClass, "w-48 shrink-0")}
+                                    placeholder="Name, e.g. Rent"
+                                    aria-label="Filter name"
+                                    value={f.name}
+                                    disabled={!editable()}
+                                    onInput={(e) => setGroups(gi(), "filters", fi(), "name", e.currentTarget.value)}
+                                  />
+                                  <textarea
+                                    class={cn(fieldClass, "h-auto min-w-64 flex-1 py-1.5 font-mono text-xs")}
+                                    rows={2}
+                                    spellcheck={false}
+                                    placeholder={EXAMPLES[grid]}
+                                    aria-label={`Expression for ${f.name || "this filter"}`}
+                                    value={f.expression}
+                                    disabled={!editable()}
+                                    onFocus={(e) => (target = { el: e.currentTarget, set })}
+                                    onInput={(e) => set(e.currentTarget.value)}
+                                  />
+                                  <Show when={editable()}>
+                                    <div class="flex items-center">
+                                      <MoveButtons
+                                        index={fi()}
+                                        count={g.filters.length}
+                                        disabled={saving()}
+                                        label="filter"
+                                        onMove={(by) => setGroups(gi(), "filters", (all) => moved(all, fi(), by))}
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => setGroups(gi(), "filters", (all) => all.filter((x) => x.key !== f.key))}
+                                        class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-red-500"
+                                        aria-label="Remove filter"
+                                        title="Remove filter"
+                                      >
+                                        <X size={14} />
+                                      </button>
+                                    </div>
+                                  </Show>
+                                </div>
+                                <div class="pl-0 sm:pl-[12.5rem]">
+                                  <ExpressionCheck expression={f.expression} grid={grid} account={props.state.account()} />
+                                </div>
+                              </li>
+                            );
+                          }}
+                        </For>
+                      </ol>
+                      <Show when={editable()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          class="mt-2"
+                          onClick={() => setGroups(gi(), "filters", g.filters.length, blankFilter())}
+                          disabled={g.filters.length >= 50}
+                        >
+                          <Plus size={14} /> Add filter
+                        </Button>
+                      </Show>
+                    </li>
+                  )}
+                </For>
+              </ol>
+            </Show>
+          </div>
+
+          <aside class="flex flex-col gap-4 self-start lg:sticky lg:top-4">
+            <p class="text-xs text-muted-foreground">
+              Click a name to put it where the cursor is in an expression. Text goes in quotes; comparisons of text ignore case; a row
+              without a category counts as "not" any category.
+            </p>
+            <Show when={settled(fields)}>
+              {(f) => (
+                <>
+                  <FieldList title="Fields" items={grid === "summary" ? f().summary : f().statement} />
+                  <FieldList
+                    title="Functions"
+                    // day() is the Statement grid's (months have no day).
+                    items={grid === "summary" ? f().functions.filter((x) => x.name !== "day()") : f().functions}
+                  />
+                </>
               )}
-            </For>
-          </ol>
-        </Show>
+            </Show>
+          </aside>
+        </div>
 
         <Show when={editable()}>
           <div class="sticky bottom-0 -mx-1 flex flex-wrap items-center gap-2 border-t border-border bg-background/95 px-1 py-3 backdrop-blur">
             <Show when={groups.length > 0}>
-              <Button variant="outline" size="sm" onClick={() => addGroup()} disabled={groups.length >= 20}>
+              <Button variant="outline" size="sm" onClick={() => addGroup()} disabled={groups.length + others().length >= 20}>
                 <Plus size={16} /> Add group
               </Button>
             </Show>
@@ -344,146 +455,23 @@ function FiltersEditor() {
   );
 }
 
-/** e.g. "2024/25 (1 Mar 2024 – 28 Feb 2025)". */
-function yearExample(g: DraftGroup) {
-  const short = MONTHS.map((m) => m.slice(0, 3));
-  const day = Math.min(Math.max(Math.trunc(g.start_day) || 1, 1), 28);
-  const month = g.start_month;
-  if (day === 1 && month === 1) return "2025 (1 Jan 2025 – 31 Dec 2025)";
-  const end = new Date(Date.UTC(2025, month - 1, day - 1));
-  return `2024/25 (${day} ${short[month - 1]} 2024 – ${end.getUTCDate()} ${short[end.getUTCMonth()]} ${end.getUTCFullYear()})`;
-}
-
-function FilterCard(props: {
-  filter: DraftFilter;
-  index: number;
-  count: number;
-  types: string[];
-  editable: boolean;
-  disabled: boolean;
-  onChange: (patch: Partial<DraftFilter>) => void;
-  onMove: (by: number) => void;
-  onRemove: () => void;
-}) {
-  const f = () => props.filter;
-  const ro = () => !props.editable;
-  const badAmount = (s: string) => s.trim() !== "" && Number.isNaN(Number(s.replace(/,/g, "")));
-  return (
-    <li class="rounded-lg bg-secondary/20 p-3">
-      <div class="flex items-end gap-2">
-        <label class="flex min-w-0 flex-1 flex-col gap-1">
-          <span class="text-xs text-muted-foreground">Filter</span>
-          <input class={fieldClass} placeholder="e.g. Rent & utilities" value={f().name} disabled={ro()} onInput={(e) => props.onChange({ name: e.currentTarget.value })} />
-        </label>
-        <Show when={props.editable}>
-          <div class="flex items-center pb-1">
-            <MoveButtons index={props.index} count={props.count} disabled={props.disabled} label="filter" onMove={props.onMove} />
-            <button
-              type="button"
-              onClick={props.onRemove}
-              class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-red-500"
-              aria-label="Remove filter"
-              title="Remove filter"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </Show>
-      </div>
-
-      <p class="mt-3 text-xs text-muted-foreground">Rows matching every condition you fill in:</p>
-      <div class="mt-1 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <label class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">From (date)</span>
-          <input type="date" class={fieldClass} value={f().date_from} disabled={ro()} onInput={(e) => props.onChange({ date_from: e.currentTarget.value })} />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">To (date, inclusive)</span>
-          <input type="date" class={fieldClass} value={f().date_to} disabled={ro()} onInput={(e) => props.onChange({ date_to: e.currentTarget.value })} />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">Amount from</span>
-          <input
-            class={cn(fieldClass, "tabular-nums", badAmount(f().min) && "border-red-500")}
-            inputmode="decimal"
-            placeholder="e.g. -5000"
-            value={f().min}
-            disabled={ro()}
-            onInput={(e) => props.onChange({ min: e.currentTarget.value })}
-          />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">Amount to</span>
-          <input
-            class={cn(fieldClass, "tabular-nums", badAmount(f().max) && "border-red-500")}
-            inputmode="decimal"
-            placeholder="e.g. 0"
-            value={f().max}
-            disabled={ro()}
-            onInput={(e) => props.onChange({ max: e.currentTarget.value })}
-          />
-        </label>
-      </div>
-
-      <div class="mt-3 grid gap-3 sm:grid-cols-2">
-        <div class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">Category is any of</span>
-          <div class="flex min-h-9 flex-wrap items-center gap-1.5 rounded-md border border-input bg-background px-2 py-1">
-            <For each={f().types}>
-              {(t) => (
-                <span class="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-xs font-medium">
-                  {t}
-                  <Show when={props.editable}>
-                    <button
-                      type="button"
-                      onClick={() => props.onChange({ types: f().types.filter((x) => x !== t) })}
-                      class="text-muted-foreground hover:text-red-500"
-                      aria-label={`Remove ${t}`}
-                    >
-                      <X size={11} />
-                    </button>
-                  </Show>
-                </span>
-              )}
-            </For>
-            <Show when={props.editable}>
-              <select
-                class="h-7 min-w-0 flex-1 bg-transparent text-xs text-muted-foreground focus:outline-none"
-                value=""
-                aria-label="Add a category"
-                onChange={(e) => {
-                  const t = e.currentTarget.value;
-                  e.currentTarget.value = "";
-                  if (t && !f().types.includes(t)) props.onChange({ types: [...f().types, t] });
-                }}
-              >
-                <option value="">{f().types.length ? "Add another…" : "Any category (add one…)"}</option>
-                <For each={props.types.filter((t) => !f().types.includes(t))}>{(t) => <option value={t}>{t}</option>}</For>
-              </select>
-            </Show>
-          </div>
-        </div>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs text-muted-foreground">Description contains any of (one per line, ignoring case)</span>
-          <textarea
-            class={cn(fieldClass, "h-auto py-1.5")}
-            rows={Math.min(4, Math.max(1, f().contains.split("\n").length))}
-            value={f().contains}
-            disabled={ro()}
-            onInput={(e) => props.onChange({ contains: e.currentTarget.value })}
-          />
-        </label>
-      </div>
-    </li>
-  );
-}
-
-/** /portal/<org>/statements/filters. Viewing needs `read-statements`; editing `write-statements`. */
+/**
+ * /portal/<org>/statements/filters?grid=…: one grid's quick filters, opened from its "⋯" menu. Viewing
+ * needs `read-statements`; changes `write-statements`.
+ */
 export function QuickFiltersPage() {
   const org = useOrg();
+  const search = useSearch({ from: "/portal/$org/statements/filters" });
   return (
     <Allowed when={can(org, "read-statements")}>
-      <StatementsShell>{() => <FiltersEditor />}</StatementsShell>
+      <StatementsShell>
+        {(state) => (
+          // Keyed: switching grids starts the editor afresh.
+          <Show when={search().grid ?? "statement"} keyed>
+            {(grid) => <FiltersEditor state={state} grid={grid} />}
+          </Show>
+        )}
+      </StatementsShell>
     </Allowed>
   );
 }

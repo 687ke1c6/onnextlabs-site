@@ -24,7 +24,7 @@ use crate::{
     auth::CurrentUser,
     db, params,
     rbac::{self, Permission},
-    AppState,
+    statement_filters, AppState,
 };
 
 const MAX_TYPE_CHARS: usize = 100;
@@ -195,6 +195,18 @@ async fn rename_type(
 
 /// The old name, or None if there's no such type in the org.
 async fn rename(db: &Db, org_id: i64, id: i64, name: &str) -> db::Result<Option<String>> {
+    // Quick filters compare `type` with the old name inside their expressions: they're rewritten
+    // here (only those comparisons, the rest as written) and saved with the rest.
+    let Some(current): Option<String> =
+        db::query_scalar("SELECT name FROM statement_types WHERE id = ? AND org_id = ?")
+            .bind(id)
+            .bind(org_id)
+            .fetch_optional(db)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let filters = statement_filters::renamed_type(db, org_id, &current, name).await?;
     // One batch: rows, rules and quick filters move to the new name first (matching the old name by
     // subquery), then the type itself. With no such type, nothing matches and nothing changes.
     let mut batch = db::Batch::new();
@@ -212,18 +224,12 @@ async fn rename(db: &Db, org_id: i64, id: i64, name: &str) -> db::Result<Option<
          WHERE org_id = ?2 AND type = (SELECT name FROM statement_types WHERE id = ?3 AND org_id = ?2)",
         params![name, org_id, id],
     );
-    // Quick filters keep types in a JSON list: swap the old name in place.
-    batch.push(
-        "UPDATE statement_quick_filters
-         SET types = (SELECT json_group_array(CASE WHEN j.value = (SELECT name FROM statement_types
-                                                                  WHERE id = ?3 AND org_id = ?2)
-                                                   THEN ?1 ELSE j.value END)
-                      FROM json_each(statement_quick_filters.types) j)
-         WHERE org_id = ?2
-           AND EXISTS (SELECT 1 FROM json_each(statement_quick_filters.types) j
-                       WHERE j.value = (SELECT name FROM statement_types WHERE id = ?3 AND org_id = ?2))",
-        params![name, org_id, id],
-    );
+    for (filter, expression) in filters {
+        batch.push(
+            "UPDATE statement_quick_filters SET expression = ? WHERE id = ? AND org_id = ?",
+            params![expression, filter, org_id],
+        );
+    }
     batch.push(
         "UPDATE statement_types SET name = ?1 WHERE id = ?3 AND org_id = ?2",
         params![name, org_id, id],
@@ -247,15 +253,9 @@ async fn delete_type(
         .iter()
         .find(|t| t.id == id)
         .ok_or_else(|| not_found("Type not found."))?;
-    let filters: i64 = db::query_scalar(
-        "SELECT count(*) FROM statement_quick_filters f, json_each(f.types) j
-         WHERE f.org_id = ? AND j.value = ?",
-    )
-    .bind(org.id)
-    .bind(&t.name)
-    .fetch_one(&state.db)
-    .await
-    .map_err(db_error)?;
+    let filters = statement_filters::using_type(&state.db, org.id, &t.name)
+        .await
+        .map_err(db_error)?;
     if t.rows > 0 || t.rules > 0 || filters > 0 {
         let mut uses = Vec::new();
         if t.rows > 0 {
@@ -410,10 +410,10 @@ mod tests {
             "INSERT INTO statement_types (id, org_id, name) VALUES (1, 1, 'Fees'), (2, 2, 'Fees')",
         )
         .await;
-        exec(&db, "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount, description, currency, type)
-                   VALUES (1, 1, 1, '2026-01-01', '1', 'x', 'ZAR', 'Fees'),
-                          (1, 1, 2, '2026-01-01', '1', 'y', 'ZAR', NULL),
-                          (2, 2, 1, '2026-01-01', '1', 'x', 'ZAR', 'Fees')").await;
+        exec(&db, "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount_cents, description, currency, type)
+                   VALUES (1, 1, 1, '2026-01-01', 100, 'x', 'ZAR', 'Fees'),
+                          (1, 1, 2, '2026-01-01', 100, 'y', 'ZAR', NULL),
+                          (2, 2, 1, '2026-01-01', 100, 'x', 'ZAR', 'Fees')").await;
         exec(
             &db,
             "INSERT INTO statement_type_rules (org_id, account_id, position, type, contains)
@@ -479,27 +479,33 @@ mod tests {
         exec(&db, "INSERT INTO statement_types (id, org_id, name) VALUES (1, 1, 'Fees'), (2, 2, 'Fees'), (3, 1, 'Rent')").await;
         exec(
             &db,
-            "INSERT INTO statement_filter_groups (id, org_id, position, name, kind)
-                   VALUES (1, 1, 0, 'G', 'filters'), (2, 2, 0, 'G', 'filters')",
+            "INSERT INTO statement_filter_groups (id, org_id, position, name, grid)
+                   VALUES (1, 1, 0, 'G', 'statement'), (2, 2, 0, 'G', 'statement')",
         )
         .await;
         exec(
             &db,
-            r#"INSERT INTO statement_quick_filters (org_id, group_id, position, name, types)
-                     VALUES (1, 1, 0, 'Both', '["Rent","Fees"]'), (1, 1, 1, 'Rent', '["Rent"]'),
-                            (2, 2, 0, 'Theirs', '["Fees"]')"#,
+            r#"INSERT INTO statement_quick_filters (org_id, group_id, position, name, expression)
+                     VALUES (1, 1, 0, 'Both', 'type IN (''Rent'', ''Fees'')'),
+                            (1, 1, 1, 'Rent', 'type = ''Rent'''),
+                            (2, 2, 0, 'Theirs', 'type = ''Fees''')"#,
         )
         .await;
 
         rename(&db, 1, 1, "Charges").await.unwrap();
-        let types: Vec<String> =
-            db::query_scalar("SELECT types FROM statement_quick_filters ORDER BY org_id, position")
-                .fetch_all(&db)
-                .await
-                .unwrap();
+        let expressions: Vec<String> = db::query_scalar(
+            "SELECT expression FROM statement_quick_filters ORDER BY org_id, position",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
         assert_eq!(
-            types,
-            [r#"["Rent","Charges"]"#, r#"["Rent"]"#, r#"["Fees"]"#]
+            expressions,
+            [
+                "type IN ('Rent', 'Charges')",
+                "type = 'Rent'",
+                "type = 'Fees'"
+            ]
         );
     }
 }

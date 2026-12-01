@@ -1,6 +1,6 @@
 [package]
 name = "onnextlabs-site"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 
 [dependencies]
@@ -32,3 +32,4 @@ statements-pdf = { path = "../statements-pdf" }
 anyhow = "1.0.104"
 ureq = { version = "3.5.2", features = ["json"] }
 db-protocol = { workspace = true, features = ["sqlite"] }
+sqlparser = "0.64.0"

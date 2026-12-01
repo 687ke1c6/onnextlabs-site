@@ -127,7 +127,7 @@ struct CheckedRow {
     date: String,
     effective_date: Option<String>,
     description: String,
-    amount: String,
+    amount_cents: i64,
     category: Option<String>,
 }
 
@@ -192,14 +192,14 @@ async fn save_split(
         match r.id {
             Some(id) => batch.push(
                 "UPDATE statement_transactions
-                 SET date = ?, effective_date = ?, description = ?, amount = ?, type = ?,
+                 SET date = ?, effective_date = ?, description = ?, amount_cents = ?, type = ?,
                      type_manual = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                  WHERE id = ? AND account_id = ? AND split_of = ?",
                 params![
                     r.date,
                     r.effective_date,
                     r.description,
-                    r.amount,
+                    r.amount_cents,
                     r.category,
                     type_manual,
                     id,
@@ -217,7 +217,7 @@ async fn save_split(
                 };
                 batch.push(
                     "INSERT INTO statement_transactions
-                         (org_id, account_id, txn_id, date, amount, description, currency, type,
+                         (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
                           type_manual, effective_date, occurrence, split_of, hand_added)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)",
                     params![
@@ -225,7 +225,7 @@ async fn save_split(
                         parent.account_id,
                         txn_id,
                         r.date,
-                        r.amount,
+                        r.amount_cents,
                         r.description,
                         parent.currency.clone(),
                         r.category,
@@ -309,7 +309,7 @@ async fn check_rows(
             date,
             effective_date,
             description,
-            amount: format_cents(cents),
+            amount_cents: cents,
             category,
         });
     }
@@ -479,8 +479,8 @@ mod tests {
         .unwrap();
         let parent: i64 = db::query_scalar(
             "INSERT INTO statement_transactions
-                 (org_id, account_id, txn_id, date, amount, description, currency, type)
-             VALUES (?, ?, 77, '2025-06-02', '10,000.00', 'TENANT', 'ZAR', 'RENT') RETURNING id",
+                 (org_id, account_id, txn_id, date, amount_cents, description, currency, type)
+             VALUES (?, ?, 77, '2025-06-02', 1000000, 'TENANT', 'ZAR', 'RENT') RETURNING id",
         )
         .bind(org)
         .bind(account)
@@ -541,19 +541,19 @@ mod tests {
             .iter()
             .map(|r| {
                 (
-                    r.amount.as_str(),
+                    r.amount_cents,
                     r.category.as_deref(),
                     r.effective_date.as_deref(),
                     r.currency.as_str(),
                 )
             })
             .collect();
-        // Amounts in one format; the list's spelling of the type.
+        // Amounts in cents; the list's spelling of the type.
         assert_eq!(
             got,
             [
-                ("-4726.16", Some("RENT"), None, "ZAR"),
-                ("4726.16", Some("UTILITIES"), Some("2025-05-31"), "ZAR")
+                (-472_616, Some("RENT"), None, "ZAR"),
+                (472_616, Some("UTILITIES"), Some("2025-05-31"), "ZAR")
             ]
         );
         assert_eq!(rows[0].txn_id, split_row_id(txn, 0));
@@ -574,11 +574,8 @@ mod tests {
         let sent = crate::statements::split_rows_of(&db, account, &[txn, 12345])
             .await
             .unwrap();
-        let sent: Vec<_> = sent
-            .iter()
-            .map(|t| (t.split_of, t.amount.as_str()))
-            .collect();
-        assert_eq!(sent, [(Some(txn), "-4726.16"), (Some(txn), "4726.16")]);
+        let sent: Vec<_> = sent.iter().map(|t| (t.split_of, t.amount_cents)).collect();
+        assert_eq!(sent, [(Some(txn), -472_616), (Some(txn), 472_616)]);
     }
 
     #[tokio::test]
@@ -675,8 +672,8 @@ mod tests {
             .unwrap();
         assert_eq!(rows_of(&db, txn).await.len(), 2);
         db::query(
-            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount, description, currency)
-             SELECT ?, id, ?, '2025-06-02', '10,000.00', 'TENANT', 'ZAR' FROM statement_accounts",
+            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount_cents, description, currency)
+             SELECT ?, id, ?, '2025-06-02', 1000000, 'TENANT', 'ZAR' FROM statement_accounts",
         )
         .bind(org)
         .bind(txn)
@@ -705,8 +702,8 @@ mod tests {
         // A row added by hand in a Google Sheet, which has been split.
         let hand: i64 = db::query_scalar(
             "INSERT INTO statement_transactions
-                 (org_id, account_id, txn_id, date, amount, description, currency, hand_added)
-             SELECT ?, id, 88, '2025-06-30', '-50.00', 'Hand', 'ZAR', 1 FROM statement_accounts
+                 (org_id, account_id, txn_id, date, amount_cents, description, currency, hand_added)
+             SELECT ?, id, 88, '2025-06-30', -5000, 'Hand', 'ZAR', 1 FROM statement_accounts
              RETURNING id",
         )
         .bind(org)

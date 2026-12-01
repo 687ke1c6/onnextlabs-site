@@ -54,7 +54,7 @@ struct RowFields {
     /// The account's identifier, if it has one.
     account_identifier: Option<String>,
     date: String,
-    amount: String,
+    amount_cents: i64,
     description: String,
     currency: String,
     #[serde(rename = "type")]
@@ -100,7 +100,7 @@ pub(crate) struct SplitRow {
     pub date: String,
     pub effective_date: Option<String>,
     pub description: String,
-    pub amount: String,
+    pub amount_cents: i64,
     pub currency: String,
     #[serde(rename = "type")]
     pub category: Option<String>,
@@ -117,12 +117,15 @@ pub(crate) struct RowDetail {
     split_parent: Option<SplitRow>,
     /// A statement row: the rows of its split, if it has one.
     splits: Vec<SplitRow>,
+    /// The bank account's balance after this row, when the account has a starting balance (as the
+    /// Statement grid's Balance column: see [`balance_after`]).
+    balance_cents: Option<i64>,
 }
 
 macro_rules! select_split_row {
     ($tail:literal) => {
         concat!(
-            "SELECT id, txn_id, date, effective_date, description, amount, currency, type
+            "SELECT id, txn_id, date, effective_date, description, amount_cents, currency, type
              FROM statement_transactions ",
             $tail
         )
@@ -132,7 +135,7 @@ macro_rules! select_split_row {
 pub(crate) async fn detail(state: &AppState, org: &Org, id: i64) -> Result<RowDetail, Response> {
     let row: RowFields = db::query_as(
         "SELECT t.id, t.txn_id, t.account_id, a.name AS account_name,
-                a.identifier AS account_identifier, t.date, t.amount, t.description, t.currency,
+                a.identifier AS account_identifier, t.date, t.amount_cents, t.description, t.currency,
                 t.type, t.type_manual, t.effective_date, t.split_of, t.hand_added, t.updated_at
          FROM statement_transactions t JOIN statement_accounts a ON a.id = t.account_id
          WHERE t.id = ? AND t.org_id = ?",
@@ -173,7 +176,9 @@ pub(crate) async fn detail(state: &AppState, org: &Org, id: i64) -> Result<RowDe
     for d in &mut documents {
         d.missing = !documents::file_exists(state, org, &d.folder, &d.filename).await;
     }
+    let balance_cents = balance_after(&state.db, row.id).await.map_err(db_error)?;
     Ok(RowDetail {
+        balance_cents,
         month: applied_month(&row.date, row.effective_date.as_deref()),
         row,
         uploads,
@@ -181,6 +186,26 @@ pub(crate) async fn detail(state: &AppState, org: &Org, id: i64) -> Result<RowDe
         split_parent,
         splits,
     })
+}
+
+/// The account's balance after row `id`, as the Statement grid works it out (`statements.rs`): the
+/// starting balance, plus every row of the account up to and including this one by transaction date
+/// then id, less every row dated before the starting date. `None` without a starting balance.
+pub(crate) async fn balance_after(db: &Db, id: i64) -> db::Result<Option<i64>> {
+    let balance: Option<Option<i64>> = db::query_scalar(
+        "SELECT a.opening_balance_cents
+                + (SELECT sum(x.amount_cents) FROM statement_transactions x
+                   WHERE x.account_id = t.account_id
+                     AND (x.date < t.date OR (x.date = t.date AND x.id <= t.id)))
+                - (SELECT coalesce(sum(x.amount_cents), 0) FROM statement_transactions x
+                   WHERE x.account_id = t.account_id AND x.date < a.opening_balance_date)
+         FROM statement_transactions t JOIN statement_accounts a ON a.id = t.account_id
+         WHERE t.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(balance.flatten())
 }
 
 /// The rows of the split of the row `parent` (a `txn_id`) in the account, in the order added.
@@ -355,8 +380,8 @@ mod tests {
         .await
         .unwrap();
         let row = db::query_scalar(
-            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount, description, currency)
-             VALUES (?, ?, 1, '2027-01-01', '-1', 'X', 'ZAR') RETURNING id",
+            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount_cents, description, currency)
+             VALUES (?, ?, 1, '2027-01-01', -100, 'X', 'ZAR') RETURNING id",
         )
         .bind(org)
         .bind(account)

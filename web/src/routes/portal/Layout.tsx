@@ -14,6 +14,7 @@ import SlidersHorizontal from "lucide-solid/icons/sliders-horizontal";
 import ShieldX from "lucide-solid/icons/shield-x";
 import KeyRound from "lucide-solid/icons/key-round";
 import UsersIcon from "lucide-solid/icons/users";
+import Wallet from "lucide-solid/icons/wallet";
 import ShieldCheck from "lucide-solid/icons/shield-check";
 import { AuthShell } from "~/components/AuthShell";
 import { Button } from "~/components/ui/button";
@@ -126,7 +127,8 @@ function Rail(props: { user: User; orgs: Org[]; onSignOut: () => void }) {
   const params = useParams({ strict: false });
   const org = () => props.orgs.find((o) => o.slug === (params() as { org?: string }).org);
   const location = useLocation();
-  const onManagePage = () => /^\/portal\/(organisations|roles|users|settings)(\/|$)/.test(location().pathname);
+  // Manage pages: the portal-wide ones, and the open org's settings (its bank accounts and templates).
+  const onManagePage = () => /^\/portal\/((organisations|roles|users|settings)|[^/]+\/banking)(\/|$)/.test(location().pathname);
 
   const item = () => cn(ITEM, collapsed() ? "justify-center" : "px-3");
   const label = () => cn("truncate", collapsed() && "sr-only");
@@ -214,7 +216,7 @@ function Rail(props: { user: User; orgs: Org[]; onSignOut: () => void }) {
           )}
         </Show>
 
-        {/* Manage: configuration pages (orgs and roles, if permitted; personal settings). */}
+        {/* Manage: configuration pages (the open org's first, then orgs and roles, if permitted; personal settings). */}
         <div class={cn(org() && "mt-2 border-t border-border pt-3")}>
           <Menu
             label="Manage"
@@ -232,6 +234,7 @@ function Rail(props: { user: User; orgs: Org[]; onSignOut: () => void }) {
             class={SIDE_MENU}
           >
             <ManageMenuItems
+              org={org()}
               admin={isAdmin(props.user)}
               manageOrgs={anywhere(props.user, props.orgs, "manage-orgs")}
               writeRoles={anywhere(props.user, props.orgs, "write-roles")}
@@ -268,10 +271,22 @@ function Rail(props: { user: User; orgs: Org[]; onSignOut: () => void }) {
   );
 }
 
-function ManageMenuItems(props: { admin: boolean; manageOrgs: boolean; writeRoles: boolean }) {
+function ManageMenuItems(props: { org?: Org; admin: boolean; manageOrgs: boolean; writeRoles: boolean }) {
   const menu = useMenu();
   return (
     <>
+      {/* The open org's own settings. */}
+      <Show when={props.org && can(props.org, "read-statements") ? props.org : undefined}>
+        {(o) => (
+          <>
+            <MenuLabel>{o().name}</MenuLabel>
+            <Link to="/portal/$org/banking" params={{ org: o().slug }} role="menuitem" class={menuItemClass} onClick={menu.close}>
+              <Wallet size={16} class="shrink-0 text-muted-foreground" /> Bank accounts & templates
+            </Link>
+            <MenuSeparator />
+          </>
+        )}
+      </Show>
       <Show when={props.manageOrgs}>
         <Link to="/portal/organisations" role="menuitem" class={menuItemClass} onClick={menu.close}>
           <Building2 size={16} class="shrink-0 text-muted-foreground" /> Organisations

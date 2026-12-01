@@ -11,6 +11,7 @@ mod auth;
 mod db;
 mod delete_impact;
 mod documents;
+mod filter_sql;
 mod orgs;
 mod rate_limit;
 mod rbac;
@@ -20,6 +21,7 @@ mod statement_filters;
 mod statement_pdf;
 mod statement_rows;
 mod statement_splits;
+mod statement_summary;
 mod statement_templates;
 mod statement_types;
 mod statements;
@@ -339,6 +341,8 @@ async fn main() {
         .merge(statement_rows::routes())
         .merge(statement_splits::routes())
         .merge(statement_filters::routes())
+        .merge(filter_sql::routes())
+        .merge(statement_summary::routes())
         .merge(statement_pdf::routes())
         .merge(statement_templates::routes())
         .merge(statement_accounts::routes())

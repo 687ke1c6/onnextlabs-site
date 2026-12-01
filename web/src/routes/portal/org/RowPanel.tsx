@@ -24,6 +24,7 @@ import {
   detachDocument,
   fetchRow,
   formatAmount,
+  formatMoney,
   formatCents,
   formatDate,
   formatPeriod,
@@ -189,11 +190,18 @@ export function RowPanel(props: {
                   <p
                     class={cn(
                       "mt-1 text-xl font-semibold font-mono tabular-nums",
-                      !isNegative(r().amount) && "text-emerald-600 dark:text-emerald-400",
+                      !isNegative(r().amount_cents) && "text-emerald-600 dark:text-emerald-400",
                     )}
                   >
-                    {formatAmount(r().amount)} <span class="text-sm font-normal text-muted-foreground">{r().currency}</span>
+                    {formatAmount(r().amount_cents)} <span class="text-sm font-normal text-muted-foreground">{r().currency}</span>
                   </p>
+                  {/* The account's balance after this row (all its rows, by date), when it has a starting balance. */}
+                  {/* A balance of 0.00 shows too (Show treats 0 as false, hence the explicit check). */}
+                  <Show when={r().balance_cents !== null && r().balance_cents !== undefined}>
+                    <p class="mt-0.5 text-sm text-muted-foreground">
+                      Balance after: <span class="font-mono tabular-nums text-foreground">{formatMoney(r().balance_cents!)}</span>
+                    </p>
+                  </Show>
                   <dl class="mt-3 grid grid-cols-2 gap-3 text-sm">
                     <div>
                       <dt class="text-xs text-muted-foreground">Date</dt>
@@ -496,8 +504,8 @@ function SplitRowItem(props: { row: SplitRow; onOpen: (id: number) => void }) {
         <Show when={props.row.type}>
           <span class="shrink-0 rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-xs font-medium">{props.row.type}</span>
         </Show>
-        <span class={cn("shrink-0 font-mono tabular-nums", !isNegative(props.row.amount) && "text-emerald-600 dark:text-emerald-400")}>
-          {formatAmount(props.row.amount)}
+        <span class={cn("shrink-0 font-mono tabular-nums", !isNegative(props.row.amount_cents) && "text-emerald-600 dark:text-emerald-400")}>
+          {formatAmount(props.row.amount_cents)}
         </span>
       </button>
     </li>
@@ -519,16 +527,16 @@ function SplitDialog(props: {
   onMount(() => dialog.showModal());
 
   const p = props.row;
-  const sign = isNegative(p.amount) ? -1 : 1;
+  const sign = isNegative(p.amount_cents) ? -1 : 1;
   // An existing pair (as this dialog makes): the row moved (same sign as the original) and the
   // row taking it off. Editing it keeps their ids, so their documents stay.
   const pair = (() => {
     if (p.splits.length !== 2) return null;
-    const moved = p.splits.find((s) => isNegative(s.amount) === (sign < 0));
+    const moved = p.splits.find((s) => isNegative(s.amount_cents) === (sign < 0));
     const offset = p.splits.find((s) => s !== moved);
     return moved && offset ? { moved, offset } : null;
   })();
-  const movedCents = pair ? amountCents(pair.moved.amount) : null;
+  const movedCents = pair ? pair.moved.amount_cents : null;
 
   const [amount, setAmount] = createSignal(movedCents !== null ? formatCents(Math.abs(movedCents)) : "");
   const [type, setType] = createSignal(pair?.moved.type ?? "");
@@ -615,8 +623,8 @@ function SplitDialog(props: {
           <div class="flex items-start justify-between gap-4">
             <div class="min-w-0">
               <span class="text-xs text-muted-foreground">Amount</span>
-              <p class={cn("text-2xl font-semibold font-mono tabular-nums", !isNegative(p.amount) && "text-emerald-600 dark:text-emerald-400")}>
-                {formatAmount(p.amount)}
+              <p class={cn("text-2xl font-semibold font-mono tabular-nums", !isNegative(p.amount_cents) && "text-emerald-600 dark:text-emerald-400")}>
+                {formatAmount(p.amount_cents)}
               </p>
             </div>
             <div class="flex min-w-0 flex-col items-end">
@@ -966,8 +974,8 @@ export function RowsPanel(props: {
                     <li class="flex items-center gap-2 border-b border-border px-2 py-1 last:border-0">
                       <span class="w-20 shrink-0 text-muted-foreground">{formatDate(r.date)}</span>
                       <span class="min-w-0 flex-1 truncate" title={r.description}>{r.description}</span>
-                      <span class={cn("shrink-0 font-mono tabular-nums", !isNegative(r.amount) && "text-emerald-600 dark:text-emerald-400")}>
-                        {formatAmount(r.amount)}
+                      <span class={cn("shrink-0 font-mono tabular-nums", !isNegative(r.amount_cents) && "text-emerald-600 dark:text-emerald-400")}>
+                        {formatAmount(r.amount_cents)}
                       </span>
                     </li>
                   )}

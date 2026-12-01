@@ -288,7 +288,7 @@ function ApplyDialog(props: {
                       <tr class="border-t border-border">
                         <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{formatDate(c.date)}</td>
                         <td class="px-3 py-1.5">{c.description}</td>
-                        <td class="whitespace-nowrap px-3 py-1.5 text-right font-mono tabular-nums">{formatAmount(c.amount)}</td>
+                        <td class="whitespace-nowrap px-3 py-1.5 text-right font-mono tabular-nums">{formatAmount(c.amount_cents)}</td>
                         <td class="px-3 py-1.5 text-muted-foreground">{c.from ?? "—"}</td>
                         <td class="px-3 py-1.5 font-medium">{c.to}</td>
                         <Show when={props.scope === "all"}>

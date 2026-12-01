@@ -1,6 +1,6 @@
 [package]
 name = "statements-pdf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Statement PDFs: a Typst template plus the statement's data, rendered to PDF."
 

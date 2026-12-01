@@ -30,7 +30,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use statements_core::id::amount_cents;
 use statements_pdf::{
     AccountInfo, Asset, ColumnKey, DateBasis, Header, LedgerBalances, Letterhead, Line, Options,
 };
@@ -100,7 +99,7 @@ struct PrintRow {
     description: String,
     #[serde(rename = "type")]
     category: Option<String>,
-    amount: String,
+    amount_cents: i64,
     currency: String,
     hand_added: bool,
 }
@@ -131,27 +130,22 @@ async fn ledger(db: &Db, account_id: i64, basis: DateBasis) -> Result<Vec<Entry>
         id: i64,
         date: String,
         effective_date: Option<String>,
-        amount: String,
+        amount_cents: i64,
     }
     let rows: Vec<Row> = db::query_as(
-        "SELECT id, date, effective_date, amount FROM statement_transactions WHERE account_id = ?",
+        "SELECT id, date, effective_date, amount_cents FROM statement_transactions WHERE account_id = ?",
     )
     .bind(account_id)
     .fetch_all(db)
     .await
     .map_err(db_error)?;
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .map(|r| {
-            let cents = amount_cents(&r.amount).map_err(|_| {
-                bad_request(&format!(
-                    "The row {} has an amount that isn't a number, so the balance can't be worked out.",
-                    r.date
-                ))
-            })?;
             let date = basis.pick(&r.date, r.effective_date.as_deref()).to_string();
-            Ok((r.id, date, cents))
+            (r.id, date, r.amount_cents)
         })
-        .collect()
+        .collect())
 }
 
 /// The balances and completeness of printing `printed` for the period `from`–`to` (inclusive),
@@ -405,7 +399,7 @@ async fn print(
             title: t.title.clone(),
             subtitle: t.subtitle.clone(),
             footer: t.footer.clone(),
-            fields: t.header_fields.clone(),
+            blocks: t.blocks.clone(),
             organisation: org.name.clone(),
             account: AccountInfo {
                 name: account.name.clone(),
@@ -422,10 +416,17 @@ async fn print(
                 group_by_type: t.group_by_type,
                 summary: t.show_summary,
                 running_balance: running,
-                paper: t.paper.clone(),
                 margin_top_mm: t.margin_top_mm,
                 margin_bottom_mm: t.margin_bottom_mm,
-                date_style: t.date_style,
+                margin_left_mm: t.margin_left_mm,
+                margin_right_mm: t.margin_right_mm,
+                date_format: t.date_format.clone(),
+                font: t.font.clone(),
+                logo_position: t.logo_position.clone(),
+                logo_keep_aspect: t.logo_keep_aspect,
+                table_heading_color: t.table_heading_color.clone(),
+                table_shading_color: t.table_shading_color.clone(),
+                text_styles: t.text_styles.clone(),
                 currency_symbol: t.currency_symbol.clone(),
                 totals: t.totals.clone(),
             },
@@ -436,22 +437,22 @@ async fn print(
         &lines,
     );
     let filename = pdf_filename(&account.name, period.as_ref(), &generated);
-    let layout = statements_pdf::layout_source(&t.layout);
-
     // Typst is CPU-bound: keep it off the async workers.
-    let pdf = tokio::task::spawn_blocking(move || statements_pdf::render(layout, &data, assets))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "statement PDF task failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
-        })?
-        .map_err(|e| {
-            tracing::error!(error = %e, "statement PDF didn't render");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("The PDF couldn't be made: {e}"),
-            )
-        })?;
+    let pdf = tokio::task::spawn_blocking(move || {
+        statements_pdf::render(statements_pdf::DEFAULT_TEMPLATE, &data, assets)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "statement PDF task failed");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
+    })?
+    .map_err(|e| {
+        tracing::error!(error = %e, "statement PDF didn't render");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("The PDF couldn't be made: {e}"),
+        )
+    })?;
 
     // The account remembers the template for next time.
     db::query("UPDATE statement_accounts SET last_template_id = ? WHERE id = ?")
@@ -506,7 +507,7 @@ async fn rows_in_order(
     ids: &[i64],
 ) -> Result<(Vec<Line>, Option<String>), Response> {
     let rows: Vec<PrintRow> = db::query_as(
-        "SELECT id, date, effective_date, description, type, amount, currency, hand_added
+        "SELECT id, date, effective_date, description, type, amount_cents, currency, hand_added
          FROM statement_transactions
          WHERE account_id = ? AND id IN (SELECT value FROM json_each(?))",
     )
@@ -519,20 +520,16 @@ async fn rows_in_order(
     let mut lines = Vec::with_capacity(ids.len());
     for id in ids {
         let r = by_id.get(id).ok_or_else(|| {
-            bad_request("Some of those rows aren't in this bank account any more. Reload and try again.")
-        })?;
-        let cents = amount_cents(&r.amount).map_err(|_| {
-            bad_request(&format!(
-                "The row {} {:?} has an amount that isn't a number.",
-                r.date, r.description
-            ))
+            bad_request(
+                "Some of those rows aren't in this bank account any more. Reload and try again.",
+            )
         })?;
         lines.push(Line {
             date: r.date.clone(),
             effective_date: r.effective_date.clone(),
             description: r.description.clone(),
             category: r.category.clone(),
-            cents,
+            cents: r.amount_cents,
             hand_added: r.hand_added,
         });
     }
@@ -566,6 +563,7 @@ fn pdf_filename(account: &str, period: Option<&(String, String)>, generated: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use statements_core::id::amount_cents;
 
     async fn setup() -> (Db, i64, i64) {
         let db = db::test_db().await;
@@ -587,14 +585,14 @@ mod tests {
 
     async fn row(db: &Db, org: i64, account: i64, txn: i64, date: &str, amount: &str) -> i64 {
         db::query_scalar(
-            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount, description, currency)
+            "INSERT INTO statement_transactions (org_id, account_id, txn_id, date, amount_cents, description, currency)
              VALUES (?, ?, ?, ?, ?, 'X', 'ZAR') RETURNING id",
         )
         .bind(org)
         .bind(account)
         .bind(txn)
         .bind(date)
-        .bind(amount)
+        .bind(amount_cents(amount).unwrap())
         .fetch_one(db)
         .await
         .unwrap()

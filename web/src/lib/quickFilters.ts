@@ -1,138 +1,76 @@
 import { json, send } from "~/lib/orgs";
-import { amountValue, type DateBasis, dayOf, type OrgTransaction } from "~/lib/statements";
+import type { DateBasis } from "~/lib/statements";
 
 /**
- * Quick filters: named filters shown as toggles above the statement grid, per organisation.
- * Toggled filters in one group combine with OR, groups with AND. A yearly group offers one filter
- * per year (e.g. tax years from 1 March), worked out from the rows.
+ * Quick filters: named SQL expressions in groups, per organisation. A group belongs to one grid:
+ * the Statement grid's filters work on rows (`type = 'RENT'`), the Summary grid's on months
+ * (`closing < 0`). Toggled filters in one group combine with OR, groups with AND. The grids send
+ * the toggled filters with their request; the server checks them and applies them in SQL.
  */
+export type Grid = "statement" | "summary";
+
 export type FilterGroup = {
   name: string;
-  kind: "filters" | "yearly";
-  /** Yearly: the month (1-12) and day (1-28) each year starts on. */
-  start_month: number | null;
-  start_day: number | null;
-  /** `filters` groups only. */
+  grid: Grid;
   filters: QuickFilter[];
 };
 
-/** Matches a row when every condition it has holds. */
 export type QuickFilter = {
   name: string;
-  /** YYYY-MM-DD, inclusive; compared with the day the row counts on (see `dateBasis`). */
-  date_from: string | null;
-  date_to: string | null;
-  /** Any of these types. */
-  types: string[];
-  /** The description contains any of these, ignoring case. */
-  contains: string[];
-  /** Inclusive. */
-  min_amount: number | null;
-  max_amount: number | null;
+  /** A SQLite WHERE expression over the grid's fields, e.g. `type IN ('EXP', 'ABC') AND day() >= '2025-03-01'`. */
+  expression: string;
 };
 
 const url = (org: string) => `/api/orgs/${encodeURIComponent(org)}/statement-filters`;
 
 export const fetchFilterGroups = async (org: string) => json<FilterGroup[]>(await fetch(url(org)), "Couldn't load the quick filters.");
 
-/** Replaces every group; returns them as saved (names trimmed, types in the list's spelling). */
+/** Replaces every group (every grid's); returns them as saved. */
 export const saveFilterGroups = async (org: string, groups: FilterGroup[]) =>
   json<FilterGroup[]>(await send("PUT", url(org), { groups }), "Couldn't save the quick filters.");
 
-export function matches(f: QuickFilter, r: OrgTransaction, basis: DateBasis): boolean {
-  const date = dayOf(r, basis);
-  if (f.date_from && date < f.date_from) return false;
-  if (f.date_to && date > f.date_to) return false;
-  if (f.types.length) {
-    const t = (r.type ?? "").toLowerCase();
-    if (!f.types.some((x) => x.toLowerCase() === t)) return false;
-  }
-  if (f.contains.length) {
-    const d = r.description.toLowerCase();
-    if (!f.contains.some((c) => d.includes(c.toLowerCase()))) return false;
-  }
-  if (f.min_amount !== null || f.max_amount !== null) {
-    const a = amountValue(r.amount);
-    if (Number.isNaN(a)) return false;
-    if (f.min_amount !== null && a < f.min_amount) return false;
-    if (f.max_amount !== null && a > f.max_amount) return false;
-  }
-  return true;
-}
+/** Where an expression went wrong (1-based), if the server could tell. */
+export type FilterError = { message: string; line: number | null; column: number | null };
 
-/** A toggle above the grid: a group's own filter, or one year of a yearly group. */
+/** Whether an expression can be used and, if so, how many of the account's rows (or months) it matches. */
+export type FilterCheck = { valid: true; matches: number; total: number } | { valid: false; error: FilterError };
+
+export const checkFilter = async (org: string, account: number, body: { expression: string; grid: Grid; date_basis: DateBasis }) =>
+  json<FilterCheck>(
+    await send("POST", `/api/orgs/${encodeURIComponent(org)}/statement-accounts/${account}/filter-check`, body),
+    "Couldn't check the expression.",
+  );
+
+export type FieldInfo = { name: string; about: string };
+export type FilterFields = { statement: FieldInfo[]; summary: FieldInfo[]; functions: FieldInfo[] };
+
+/** What expressions can use, per grid, and the functions. */
+export const fetchFilterFields = async () => json<FilterFields>(await fetch("/api/statement-filter-fields"), "Couldn't load the fields.");
+
+/** A toggle in a grid's quick filter menu. */
 export type Chip = {
-  /** Stable across visits (group and filter names, or the year's first day). */
+  /** Stable across visits: the group's and filter's names. */
   id: string;
   label: string;
+  /** The expression, for the tooltip. */
   title: string;
   filter: QuickFilter;
 };
 
-const pad = (n: number) => String(n).padStart(2, "0");
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const longDate = (iso: string) => `${Number(iso.slice(8, 10))} ${MONTHS[Number(iso.slice(5, 7)) - 1]} ${iso.slice(0, 4)}`;
+export const groupChips = (group: FilterGroup): Chip[] =>
+  group.filters.map((f) => ({ id: `${group.name}\u001f${f.name}`, label: f.name, title: f.expression, filter: f }));
 
-/** The day before `iso` (YYYY-MM-DD). */
-function dayBefore(iso: string) {
-  const d = new Date(`${iso}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
-}
+/** What a grid sends for its toggled filters: by group, only groups with something toggled. */
+export type ToggledFilters = { name: string; expression: string }[][];
 
-/** One chip per year with rows, newest first: "2024/25" (or "2024" for years from 1 January). */
-export function yearlyChips(group: FilterGroup, rows: OrgTransaction[], basis: DateBasis): Chip[] {
-  const md = `${pad(group.start_month ?? 1)}-${pad(group.start_day ?? 1)}`;
-  const years = new Set<number>();
-  for (const r of rows) {
-    const date = dayOf(r, basis);
-    const y = Number(date.slice(0, 4));
-    years.add(date.slice(5) >= md ? y : y - 1);
-  }
-  return [...years]
-    .sort((a, b) => b - a)
-    .map((y) => {
-      const from = `${y}-${md}`;
-      const to = dayBefore(`${y + 1}-${md}`);
-      return {
-        id: `${group.name}\u001f${from}`,
-        label: md === "01-01" ? String(y) : `${y}/${pad((y + 1) % 100)}`,
-        title: `${longDate(from)} – ${longDate(to)}`,
-        filter: { name: String(y), date_from: from, date_to: to, types: [], contains: [], min_amount: null, max_amount: null },
-      };
-    });
-}
+export const toggledFilters = (groups: { chips: Chip[] }[], active: Set<string>): ToggledFilters =>
+  groups
+    .map((g) => g.chips.filter((c) => active.has(c.id)).map((c) => ({ name: c.filter.name, expression: c.filter.expression })))
+    .filter((fs) => fs.length > 0);
 
-export function groupChips(group: FilterGroup, rows: OrgTransaction[], basis: DateBasis): Chip[] {
-  if (group.kind === "yearly") return yearlyChips(group, rows, basis);
-  return group.filters.map((f) => ({ id: `${group.name}\u001f${f.name}`, label: f.name, title: describe(f), filter: f }));
-}
-
-/** A filter's conditions in words, for tooltips. */
-export function describe(f: QuickFilter): string {
-  const parts: string[] = [];
-  if (f.date_from && f.date_to) parts.push(`${longDate(f.date_from)} – ${longDate(f.date_to)}`);
-  else if (f.date_from) parts.push(`from ${longDate(f.date_from)}`);
-  else if (f.date_to) parts.push(`to ${longDate(f.date_to)}`);
-  if (f.types.length) parts.push(`category ${f.types.join(" or ")}`);
-  if (f.contains.length) parts.push(`description has ${f.contains.map((c) => `"${c}"`).join(" or ")}`);
-  if (f.min_amount !== null && f.max_amount !== null) parts.push(`amount ${f.min_amount} to ${f.max_amount}`);
-  else if (f.min_amount !== null) parts.push(`amount ≥ ${f.min_amount}`);
-  else if (f.max_amount !== null) parts.push(`amount ≤ ${f.max_amount}`);
-  return parts.join(", ");
-}
-
-/**
- * The rows the toggled chips let through: within a group any toggled chip (OR), across groups
- * all of them (AND). Groups with nothing toggled don't filter.
- */
-export function applyChips(
-  rows: OrgTransaction[],
-  groups: { chips: Chip[] }[],
-  active: Set<string>,
-  basis: DateBasis,
-): OrgTransaction[] {
-  const filters = groups.map((g) => g.chips.filter((c) => active.has(c.id)).map((c) => c.filter)).filter((fs) => fs.length > 0);
-  if (!filters.length) return rows;
-  return rows.filter((r) => filters.every((fs) => fs.some((f) => matches(f, r, basis))));
-}
+/** The toggled filters in words, e.g. "Tax year: 2024/25 or 2025/26", for printing. */
+export const toggledInWords = (groups: { group: FilterGroup; chips: Chip[] }[], active: Set<string>): string[] =>
+  groups
+    .map((g) => ({ name: g.group.name, on: g.chips.filter((c) => active.has(c.id)).map((c) => c.label) }))
+    .filter((g) => g.on.length > 0)
+    .map((g) => `${g.name}: ${g.on.join(" or ")}`);

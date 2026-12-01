@@ -7,7 +7,7 @@ import { useOrg } from "~/routes/portal/org/OrgLayout";
 
 const TAB = "rounded-md px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-/** Statement | Uploads | Type rules | Quick filters | Accounts | Templates, under the page header. */
+/** Statement | Summary | Uploads | Category rules, under the page header. (Quick filters open from a grid's "⋯" menu.) */
 export function StatementsTabs() {
   const org = useOrg();
   return (
@@ -21,6 +21,15 @@ export function StatementsTabs() {
         inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
       >
         Statement
+      </Link>
+      <Link
+        to="/portal/$org/statements/summary"
+        params={{ org: org.slug }}
+        class={TAB}
+        activeProps={{ class: "bg-secondary text-foreground" }}
+        inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
+      >
+        Summary
       </Link>
       <Link
         to="/portal/$org/statements/uploads"
@@ -39,33 +48,6 @@ export function StatementsTabs() {
         inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
       >
         Category rules
-      </Link>
-      <Link
-        to="/portal/$org/statements/filters"
-        params={{ org: org.slug }}
-        class={TAB}
-        activeProps={{ class: "bg-secondary text-foreground" }}
-        inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
-      >
-        Quick filters
-      </Link>
-      <Link
-        to="/portal/$org/statements/accounts"
-        params={{ org: org.slug }}
-        class={TAB}
-        activeProps={{ class: "bg-secondary text-foreground" }}
-        inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
-      >
-        Bank accounts
-      </Link>
-      <Link
-        to="/portal/$org/statements/templates"
-        params={{ org: org.slug }}
-        class={TAB}
-        activeProps={{ class: "bg-secondary text-foreground" }}
-        inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
-      >
-        Templates
       </Link>
     </nav>
   );
@@ -109,8 +91,8 @@ export function TransactionsTable(props: {
                 </td>
                 {/* Kept exactly as stored (trailing spaces and "_" suffixes are part of the id). */}
                 <td class="whitespace-pre-wrap break-words px-4 py-2">{t.description}</td>
-                <td class={cn("whitespace-nowrap px-4 py-2 text-right font-mono tabular-nums", isNegative(t.amount) ? "" : "text-emerald-600 dark:text-emerald-400")}>
-                  {formatAmount(t.amount)} <span class="text-xs text-muted-foreground">{t.currency}</span>
+                <td class={cn("whitespace-nowrap px-4 py-2 text-right font-mono tabular-nums", isNegative(t.amount_cents) ? "" : "text-emerald-600 dark:text-emerald-400")}>
+                  {formatAmount(t.amount_cents)} <span class="text-xs text-muted-foreground">{t.currency}</span>
                 </td>
                 <td class="px-4 py-2">
                   <span class="inline-flex w-full items-center gap-1">

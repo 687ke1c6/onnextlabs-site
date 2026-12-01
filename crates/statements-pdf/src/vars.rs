@@ -1,4 +1,4 @@
-//! `{name}` variables in a template's text (title, subtitle, header fields, footer), filled in
+//! `{name}` variables in a template's text (title, subtitle, field blocks, footer), filled in
 //! before the text reaches Typst, so whatever is typed prints as plain text.
 //!
 //! `{{` and `}}` print a literal brace. An unknown name, or a `{` with no `}`, is an error, which
@@ -19,10 +19,19 @@ pub const VARIABLES: [(&str, &str); 16] = [
     ("currency", "The rows' currency, e.g. ZAR"),
     ("period.from", "The first day of the statement period"),
     ("period.to", "The last day of the statement period"),
-    ("balance.opening", "The balance at the start of the period"),
-    ("balance.closing", "The balance at the end of the period"),
+    (
+        "balance.opening",
+        "The balance at the start of the period (nothing when the bank account has no starting balance)",
+    ),
+    (
+        "balance.closing",
+        "The balance at the end of the period (nothing when the bank account has no starting balance)",
+    ),
     ("total.in", "Money in, of the printed rows"),
-    ("total.out", "Money out, of the printed rows"),
+    (
+        "total.out",
+        "Money out, of the printed rows (without its minus sign)",
+    ),
     ("total.net", "Money in less money out, of the printed rows"),
     ("count", "How many rows are printed"),
     (

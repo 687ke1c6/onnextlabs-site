@@ -1,6 +1,7 @@
 //! A bank statement, whatever its format: detect the format from the file's shape, parse it, then give every row
 //! its id (`id.rs`). Detection and parsing of CSVs follow n8n's "Determine Statement Type" -> "Parse ..." nodes;
-//! PDFs (`sb_pdf`) are told apart by the layout version they state.
+//! PDFs are told apart by their text: Standard Bank's (`sb_pdf`) by the layout version they state, FNB's
+//! (`fnb_pdf`) by their title and footer.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::hash::{self, DateFormat};
 use crate::id::{self, ID_LIMIT};
-use crate::{googlesheet_csv, sb_csv, sb_pdf, sb_pdf_csv};
+use crate::{fnb_pdf, googlesheet_csv, sb_csv, sb_pdf, sb_pdf_csv};
 
 /// A statement format this app can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,15 +26,18 @@ pub enum Format {
     GoogleSheetCsv,
     /// Standard Bank PDF "Transaction History Statement", layout version 2026-01 (`sb_pdf`).
     SbPdf2026_01,
+    /// FNB PDF "Transaction History" (`fnb_pdf`).
+    FnbPdf,
 }
 
 impl Format {
     /// Every known format, in detection order.
-    pub const ALL: [Format; 4] = [
+    pub const ALL: [Format; 5] = [
         Format::SbCsv,
         Format::SbPdfCsv,
         Format::GoogleSheetCsv,
         Format::SbPdf2026_01,
+        Format::FnbPdf,
     ];
 
     /// The name used in the config and messages.
@@ -43,12 +47,13 @@ impl Format {
             Format::SbPdfCsv => "sb_pdf_csv",
             Format::GoogleSheetCsv => "googlesheet_csv",
             Format::SbPdf2026_01 => "sb_pdf_2026_01",
+            Format::FnbPdf => "fnb_pdf",
         }
     }
 
     /// A PDF, rather than a CSV.
     pub fn is_pdf(self) -> bool {
-        matches!(self, Format::SbPdf2026_01)
+        matches!(self, Format::SbPdf2026_01 | Format::FnbPdf)
     }
 
     /// The format with this config name (e.g. `sb_csv`).
@@ -62,6 +67,7 @@ impl Format {
             Format::SbPdfCsv => "Standard Bank PDF, converted to CSV",
             Format::GoogleSheetCsv => "Google Sheet export (CSV)",
             Format::SbPdf2026_01 => "Standard Bank PDF statement (2026-01 layout)",
+            Format::FnbPdf => "FNB PDF statement (Transaction History)",
         }
     }
 
@@ -72,6 +78,9 @@ impl Format {
             Format::SbPdfCsv => "header row starts \"description,amount,date\"",
             Format::GoogleSheetCsv => "header row has id, date, amount and description columns",
             Format::SbPdf2026_01 => "a PDF whose footer reads \"PPB00067436 2026-01\"",
+            Format::FnbPdf => {
+                "an FNB PDF titled \"Transaction History\" with a \"Selected Account\""
+            }
         }
     }
 
@@ -81,7 +90,7 @@ impl Format {
             Format::SbPdfCsv => sb_pdf_csv::matches(rows),
             Format::GoogleSheetCsv => googlesheet_csv::matches(rows),
             // Not a CSV.
-            Format::SbPdf2026_01 => false,
+            Format::SbPdf2026_01 | Format::FnbPdf => false,
         }
     }
 
@@ -90,7 +99,9 @@ impl Format {
             Format::SbCsv => sb_csv::parse(rows),
             Format::SbPdfCsv => sb_pdf_csv::parse(rows),
             Format::GoogleSheetCsv => googlesheet_csv::parse(rows),
-            Format::SbPdf2026_01 => unreachable!("a PDF format never matches CSV rows"),
+            Format::SbPdf2026_01 | Format::FnbPdf => {
+                unreachable!("a PDF format never matches CSV rows")
+            }
         }
     }
 }
@@ -224,9 +235,17 @@ pub fn parse<R: Read>(mut reader: R) -> Result<Statement> {
     })
 }
 
-/// A PDF statement: the layout it states decides the format.
+/// The text of a PDF, page by page as the bank laid it out.
+pub fn pdf_text(pdf: &[u8]) -> Result<String> {
+    pdf_extract::extract_text_from_mem(pdf).context("reading the PDF's text")
+}
+
+/// A PDF statement: its text decides the format.
 fn parse_pdf(pdf: &[u8]) -> Result<Statement> {
-    let text = sb_pdf::text(pdf)?;
+    let text = pdf_text(pdf)?;
+    if fnb_pdf::matches(&text) {
+        return finish_pdf(Format::FnbPdf, fnb_pdf::parse_text(&text));
+    }
     let format = match sb_pdf::kind(&text) {
         sb_pdf::Kind::Current => Format::SbPdf2026_01,
         sb_pdf::Kind::OtherVersion(version) => bail!(
@@ -236,15 +255,21 @@ fn parse_pdf(pdf: &[u8]) -> Result<Statement> {
             sb_pdf::VERSION
         ),
         sb_pdf::Kind::Unknown => bail!(
-            "unrecognised PDF. The only PDF statements this app reads are {}.",
-            Format::SbPdf2026_01
+            "unrecognised PDF. The PDF statements this app reads are {} and {}.",
+            Format::SbPdf2026_01,
+            Format::FnbPdf
         ),
     };
+    finish_pdf(format, sb_pdf::parse_text(&text))
+}
+
+/// A PDF format's rows, with their ids.
+fn finish_pdf(format: Format, parsed: Result<Parsed>) -> Result<Statement> {
     let Parsed {
         account_number,
         mut transactions,
         ..
-    } = sb_pdf::parse_text(&text).with_context(|| format!("parsing {format}"))?;
+    } = parsed.with_context(|| format!("parsing {format}"))?;
     assign_ids(&mut transactions)?;
     Ok(Statement {
         format,

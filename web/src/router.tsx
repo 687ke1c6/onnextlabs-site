@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, lazyRouteComponent, Outlet } from "@tanstack/solid-router";
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, Outlet, redirect } from "@tanstack/solid-router";
 import { Home } from "~/routes/Home";
 import { LoginPage } from "~/routes/Login";
 
@@ -31,12 +31,12 @@ const OrgLayout = lazyRouteComponent(() => import("~/routes/portal/org/OrgLayout
 const OrgDashboardPage = lazyRouteComponent(() => import("~/routes/portal/org/Dashboard"), "OrgDashboardPage");
 const DocumentsPage = lazyRouteComponent(() => import("~/routes/portal/org/Documents"), "DocumentsPage");
 const TransactionsPage = lazyRouteComponent(() => import("~/routes/portal/org/Transactions"), "TransactionsPage");
+const SummaryPage = lazyRouteComponent(() => import("~/routes/portal/org/Summary"), "SummaryPage");
 const UploadsPage = lazyRouteComponent(() => import("~/routes/portal/org/Statements"), "UploadsPage");
 const StatementDetailPage = lazyRouteComponent(() => import("~/routes/portal/org/StatementDetail"), "StatementDetailPage");
 const TypeRulesPage = lazyRouteComponent(() => import("~/routes/portal/org/TypeRules"), "TypeRulesPage");
-const AccountsPage = lazyRouteComponent(() => import("~/routes/portal/org/Accounts"), "AccountsPage");
 const TemplateEditorPage = lazyRouteComponent(() => import("~/routes/portal/org/TemplateEditor"), "TemplateEditorPage");
-const TemplatesPage = lazyRouteComponent(() => import("~/routes/portal/org/Templates"), "TemplatesPage");
+const BankingPage = lazyRouteComponent(() => import("~/routes/portal/org/Banking"), "BankingPage");
 const QuickFiltersPage = lazyRouteComponent(() => import("~/routes/portal/org/QuickFilters"), "QuickFiltersPage");
 
 // /portal                      your organisations (PortalLayout: session, org list, rail)
@@ -48,12 +48,15 @@ const QuickFiltersPage = lazyRouteComponent(() => import("~/routes/portal/org/Qu
 // /portal/<org>                an org's dashboard (OrgLayout: resolves the slug)
 // /portal/<org>/documents      its document store (read-docs; uploading needs write-docs)
 // /portal/<org>/statements     every saved transaction (read-statements)
+// /portal/<org>/statements/summary   the chosen account month by month (read-statements)
 // /portal/<org>/statements/uploads   saved statement files and upload exclusions; uploading needs write-statements
 // /portal/<org>/statements/rules     the account's type rules (editing needs write-statements)
-// /portal/<org>/statements/accounts  accounts (changes need write-statements)
-// /portal/<org>/statements/filters   quick filters for the grid (editing needs write-statements)
-// /portal/<org>/statements/templates the org's statement PDF templates (editing needs write-statements)
-// /portal/<org>/statements/templates/<id>  designing one
+// /portal/<org>/statements/filters?grid=statement|summary  a grid's quick filters, opened from its
+//                              "⋯" menu (editing needs write-statements)
+// /portal/<org>/banking      its bank accounts and statement templates, from the Manage menu
+//                              (read-statements; changes need write-statements)
+// /portal/<org>/banking/templates/<id>  designing a template
+// (/portal/<org>/statements/accounts and /statements/templates[/<id>], their old homes, redirect.)
 // /portal/<org>/statements/<id>      one saved statement
 // Static segments win over $org, and the server reserves those names as slugs.
 // What's shown here is cosmetic: the API enforces access.
@@ -81,16 +84,46 @@ const orgDocumentsRoute = createRoute({
 });
 
 const orgStatementsRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements", component: TransactionsPage });
+const orgSummaryRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/summary", component: SummaryPage });
 const orgUploadsRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/uploads", component: UploadsPage });
 const orgTypeRulesRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/rules", component: TypeRulesPage });
-const orgAccountsRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/accounts", component: AccountsPage });
-const orgTemplatesRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/templates", component: TemplatesPage });
+const orgBankingRoute = createRoute({ getParentRoute: () => orgRoute, path: "banking", component: BankingPage });
 const orgTemplateEditorRoute = createRoute({
   getParentRoute: () => orgRoute,
-  path: "statements/templates/$template",
+  path: "banking/templates/$template",
   component: TemplateEditorPage,
 });
-const orgQuickFiltersRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/filters", component: QuickFiltersPage });
+// Old addresses (bookmarks, links in saved notes).
+const orgOldAccountsRoute = createRoute({
+  getParentRoute: () => orgRoute,
+  path: "statements/accounts",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/portal/$org/banking", params: { org: params.org }, hash: "accounts", replace: true });
+  },
+});
+const orgOldTemplatesRoute = createRoute({
+  getParentRoute: () => orgRoute,
+  path: "statements/templates",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/portal/$org/banking", params: { org: params.org }, hash: "templates", replace: true });
+  },
+});
+const orgOldTemplateRoute = createRoute({
+  getParentRoute: () => orgRoute,
+  path: "statements/templates/$template",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/portal/$org/banking/templates/$template", params, replace: true });
+  },
+});
+export const orgQuickFiltersRoute = createRoute({
+  getParentRoute: () => orgRoute,
+  path: "statements/filters",
+  component: QuickFiltersPage,
+  // ?grid=summary — the grid whose filters these are; the Statement grid's otherwise.
+  validateSearch: (s: Record<string, unknown>): { grid?: "statement" | "summary" } => ({
+    grid: s.grid === "summary" ? "summary" : s.grid === "statement" ? "statement" : undefined,
+  }),
+});
 const orgStatementRoute = createRoute({
   getParentRoute: () => orgRoute,
   path: "statements/$upload",
@@ -112,12 +145,15 @@ export const router = createRouter({
         orgDashboardRoute,
         orgDocumentsRoute,
         orgStatementsRoute,
+        orgSummaryRoute,
         orgUploadsRoute,
         orgTypeRulesRoute,
-        orgAccountsRoute,
+        orgBankingRoute,
         orgQuickFiltersRoute,
-        orgTemplatesRoute,
         orgTemplateEditorRoute,
+        orgOldAccountsRoute,
+        orgOldTemplatesRoute,
+        orgOldTemplateRoute,
         orgStatementRoute,
       ]),
     ]),

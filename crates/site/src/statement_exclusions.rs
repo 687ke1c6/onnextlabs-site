@@ -249,7 +249,7 @@ struct Match {
     id: i64,
     date: String,
     description: String,
-    amount: String,
+    amount_cents: i64,
     currency: String,
     /// Rows in its split (deleted with it), and documents attached (the links go; the
     /// documents stay).
@@ -267,7 +267,7 @@ async fn saved_matches(db: &Db, account_id: i64, rule: usize) -> Result<Vec<Matc
         .check()
         .map_err(|e| bad_request(&format!("That exclusion isn't valid: {e}.")))?;
     let rows: Vec<Match> = db::query_as(
-        "SELECT t.id, t.date, t.description, t.amount, t.currency,
+        "SELECT t.id, t.date, t.description, t.amount_cents, t.currency,
                 (SELECT count(*) FROM statement_transactions s
                  WHERE s.account_id = t.account_id AND s.split_of = t.txn_id) AS split_rows,
                 (SELECT count(*) FROM statement_transaction_documents d WHERE d.transaction_id = t.id)
@@ -455,12 +455,12 @@ mod tests {
         // An authorisation (split in two), the settled purchase, and a fee.
         db::query(
             "INSERT INTO statement_transactions
-                 (org_id, account_id, txn_id, date, amount, description, currency, split_of, hand_added)
-             VALUES (?1, ?2, 1, '2026-10-30', '-50.00', 'OUTSTANDING CARD AUTHORISATION WOOLWORTHS', 'ZAR', NULL, 0),
-                    (?1, ?2, 2, '2026-10-30', '-20.00', 'Card authorisation part', 'ZAR', 1, 1),
-                    (?1, ?2, 3, '2026-10-30', '20.00', 'Card authorisation part', 'ZAR', 1, 1),
-                    (?1, ?2, 4, '2026-11-01', '-50.00', 'WOOLWORTHS BELVEDERE', 'ZAR', NULL, 0),
-                    (?1, ?2, 5, '2026-11-02', '-7.50', 'MONTHLY FEE', 'ZAR', NULL, 0)",
+                 (org_id, account_id, txn_id, date, amount_cents, description, currency, split_of, hand_added)
+             VALUES (?1, ?2, 1, '2026-10-30', -5000, 'OUTSTANDING CARD AUTHORISATION WOOLWORTHS', 'ZAR', NULL, 0),
+                    (?1, ?2, 2, '2026-10-30', -2000, 'Card authorisation part', 'ZAR', 1, 1),
+                    (?1, ?2, 3, '2026-10-30', 2000, 'Card authorisation part', 'ZAR', 1, 1),
+                    (?1, ?2, 4, '2026-11-01', -5000, 'WOOLWORTHS BELVEDERE', 'ZAR', NULL, 0),
+                    (?1, ?2, 5, '2026-11-02', -750, 'MONTHLY FEE', 'ZAR', NULL, 0)",
         )
         .bind(org)
         .bind(account)

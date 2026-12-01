@@ -1,37 +1,44 @@
 import { createEffect, createResource, createSignal, For, on, Show } from "solid-js";
 import { Link, useNavigate } from "@tanstack/solid-router";
 import Copy from "lucide-solid/icons/copy";
+import Download from "lucide-solid/icons/download";
 import Loader2 from "lucide-solid/icons/loader-circle";
 import Pencil from "lucide-solid/icons/pencil";
 import Plus from "lucide-solid/icons/plus";
 import Trash from "lucide-solid/icons/trash";
+import Upload from "lucide-solid/icons/upload";
 import X from "lucide-solid/icons/x";
 import { DeleteDialog } from "~/components/DeleteDialog";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { can } from "~/lib/orgs";
-import { createTemplate, deleteTemplate, fetchTemplates, formatDate, type Template } from "~/lib/statements";
+import {
+  createTemplate,
+  deleteTemplate,
+  fetchTemplates,
+  formatDate,
+  importTemplate,
+  type Template,
+  templateExportUrl,
+} from "~/lib/statements";
 import { cn, settled } from "~/lib/utils";
-import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
-import { type AccountState, StatementsShell } from "~/routes/portal/org/StatementsShell";
+import type { AccountState } from "~/routes/portal/org/StatementsShell";
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 const ICON_BUTTON =
   "flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-/** A name (and a layout, for a new one) for a new template or a copy. */
+/** A name for a new template or a copy. */
 function NewTemplateDialog(props: {
-  /** null = closed; "new" = from a layout; a template = a copy of it. */
+  /** null = closed; "new" = a new one; a template = a copy of it. */
   from: Template | "new" | null;
-  layouts: { name: string; label: string }[];
   onCreated: (id: number) => void;
   onClose: () => void;
 }) {
   const org = useOrg();
   let dialog!: HTMLDialogElement;
   const [name, setName] = createSignal("");
-  const [layout, setLayout] = createSignal("standard");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   createEffect(
@@ -40,7 +47,6 @@ function NewTemplateDialog(props: {
       (from) => {
         setError(null);
         setName(from && from !== "new" ? `${from.name} (copy)` : "");
-        setLayout("standard");
         if (from) dialog.showModal();
         else if (dialog.open) dialog.close();
       },
@@ -53,7 +59,7 @@ function NewTemplateDialog(props: {
     setError(null);
     try {
       const from = props.from;
-      const t = await createTemplate(org.slug, from === "new" ? { name: name(), layout: layout() } : { name: name(), copy_of: from!.id });
+      const t = await createTemplate(org.slug, from === "new" ? { name: name() } : { name: name(), copy_of: from!.id });
       props.onCreated(t.id);
     } catch (err) {
       setError(errorText(err, "Couldn't create the template."));
@@ -86,19 +92,6 @@ function NewTemplateDialog(props: {
           <span class="text-muted-foreground">Name</span>
           <Input value={name()} onInput={(e) => setName(e.currentTarget.value)} maxLength={100} required placeholder="e.g. Bank style" />
         </label>
-        <Show when={props.from === "new"}>
-          <label class="flex flex-col gap-1.5 text-sm">
-            <span class="text-muted-foreground">Layout</span>
-            <select
-              value={layout()}
-              onChange={(e) => setLayout(e.currentTarget.value)}
-              class="h-9 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <For each={props.layouts}>{(l) => <option value={l.name}>{l.label}</option>}</For>
-            </select>
-            <span class="text-xs text-muted-foreground">It starts with that layout's usual header fields and options.</span>
-          </label>
-        </Show>
         <Show when={error()}>
           <p role="alert" class="text-sm text-red-500">{error()}</p>
         </Show>
@@ -118,31 +111,99 @@ function NewTemplateDialog(props: {
   );
 }
 
-function TemplatesList(props: { state: AccountState }) {
+/** The org's statement templates: create, copy, delete; each opens in the template editor. */
+export function TemplatesSection(props: { state: AccountState }) {
   const org = useOrg();
   const editable = can(org, "write-statements");
   const navigate = useNavigate();
   const [list, { refetch }] = createResource(() => org.slug, fetchTemplates);
-  const open = (id: number) => void navigate({ to: "/portal/$org/statements/templates/$template", params: { org: org.slug, template: String(id) } });
+  const open = (id: number) => void navigate({ to: "/portal/$org/banking/templates/$template", params: { org: org.slug, template: String(id) } });
   const [creating, setCreating] = createSignal<Template | "new" | null>(null);
   const [deleting, setDeleting] = createSignal<Template | null>(null);
   const templates = () => settled(list)?.templates ?? [];
-  const layoutLabel = (name: string) => settled(list)?.layouts.find((l) => l.name === name)?.label ?? name;
+  // Importing a template file: it opens in the editor once it's in.
+  const [importing, setImporting] = createSignal(false);
+  const [importError, setImportError] = createSignal<string | null>(null);
+  // An import that left out its logo or letterhead: say so here rather than opening it.
+  const [partial, setPartial] = createSignal<{ id: number; name: string; skipped: string[] } | null>(null);
+  let importInput!: HTMLInputElement;
+  const importFile = async (file: File | undefined) => {
+    importInput.value = "";
+    if (!file) return;
+    setImporting(true);
+    setImportError(null);
+    setPartial(null);
+    try {
+      const t = await importTemplate(org.slug, await file.text());
+      if (t.skipped.length === 0) {
+        open(t.id);
+      } else {
+        setPartial({ id: t.id, name: t.name, skipped: t.skipped });
+        void refetch();
+      }
+    } catch (e) {
+      setImportError(errorText(e, "Couldn't import the template."));
+    } finally {
+      setImporting(false);
+    }
+  };
 
   return (
-    <section class="mt-6 flex flex-col gap-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="max-w-2xl text-sm text-muted-foreground">
+    <section id="templates" class="flex scroll-mt-6 flex-col gap-4">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+        <h2 class="text-lg font-semibold tracking-tight">Statement templates</h2>
+        <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
           How statements print as PDF. Templates belong to the organisation: print any bank account with any of them, picking one when you
           print from the Statement grid. Each bank account remembers the last one used.
         </p>
+        </div>
         <Show when={editable}>
-          <Button size="sm" onClick={() => setCreating("new")}>
-            <Plus size={16} /> New template
-          </Button>
+          <div class="flex gap-2">
+            <input
+              ref={importInput}
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+              onChange={(e) => void importFile(e.currentTarget.files?.[0])}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={importing()}
+              onClick={() => importInput.click()}
+              title="A template exported from here or another organisation; its logo and letterhead go into Documents / Branding"
+            >
+              <Show when={importing()} fallback={<Upload size={16} />}>
+                <Loader2 size={16} class="animate-spin" />
+              </Show>
+              Import…
+            </Button>
+            <Button size="sm" onClick={() => setCreating("new")}>
+              <Plus size={16} /> New template
+            </Button>
+          </div>
         </Show>
       </div>
 
+      <Show when={importError()}>
+        <p role="alert" class="text-sm text-red-500">{importError()}</p>
+      </Show>
+      <Show when={partial()}>
+        {(p) => (
+          <p role="status" class="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm">
+            Imported{" "}
+            <Link
+              to="/portal/$org/banking/templates/$template"
+              params={{ org: org.slug, template: String(p().id) }}
+              class="font-medium underline underline-offset-2"
+            >
+              {p().name}
+            </Link>{" "}
+            without {p().skipped.join(" or ")}. Pick one in the template if you want it.
+          </p>
+        )}
+      </Show>
       <Show when={list.error}>
         <p class="text-sm text-red-500">{errorText(list.error, "Couldn't load the templates.")}</p>
       </Show>
@@ -152,9 +213,8 @@ function TemplatesList(props: { state: AccountState }) {
           <thead class="border-b border-border bg-secondary/30 text-left text-xs text-muted-foreground">
             <tr>
               <th class="px-4 py-2.5 font-medium">Name</th>
-              <th class="px-4 py-2.5 font-medium">Layout</th>
               <th class="px-4 py-2.5 font-medium">Changed</th>
-              <th class="w-32 px-2 py-2.5">
+              <th class="w-40 px-2 py-2.5">
                 <span class="sr-only">Actions</span>
               </th>
             </tr>
@@ -165,14 +225,13 @@ function TemplatesList(props: { state: AccountState }) {
                 <tr class="border-b border-border last:border-0 hover:bg-accent/30">
                   <td class="px-4 py-2.5">
                     <Link
-                      to="/portal/$org/statements/templates/$template"
+                      to="/portal/$org/banking/templates/$template"
                       params={{ org: org.slug, template: String(t.id) }}
                       class="font-medium underline-offset-2 hover:underline"
                     >
                       {t.name}
                     </Link>
                   </td>
-                  <td class="px-4 py-2.5">{layoutLabel(t.layout)}</td>
                   <td class="px-4 py-2.5 text-muted-foreground">{formatDate(t.updated_at)}</td>
                   <td class="px-2 py-1.5">
                     <div class="flex justify-end gap-1">
@@ -185,6 +244,15 @@ function TemplatesList(props: { state: AccountState }) {
                       >
                         <Pencil size={14} />
                       </button>
+                      <a
+                        class={cn(ICON_BUTTON, "hover:text-accent-foreground")}
+                        href={templateExportUrl(org.slug, t.id)}
+                        download=""
+                        aria-label={`Export ${t.name}`}
+                        title="Export to a file (its logo and letterhead in it)"
+                      >
+                        <Download size={14} />
+                      </a>
                       <Show when={editable}>
                         <button
                           type="button"
@@ -216,7 +284,6 @@ function TemplatesList(props: { state: AccountState }) {
 
       <NewTemplateDialog
         from={creating()}
-        layouts={settled(list)?.layouts ?? []}
         onCreated={(id) => {
           setCreating(null);
           open(id);
@@ -245,15 +312,5 @@ function TemplatesList(props: { state: AccountState }) {
         onClose={() => setDeleting(null)}
       />
     </section>
-  );
-}
-
-/** /portal/<org>/statements/templates. Viewing needs `read-statements`; changes `write-statements`. */
-export function TemplatesPage() {
-  const org = useOrg();
-  return (
-    <Allowed when={can(org, "read-statements")}>
-      <StatementsShell>{(state) => <TemplatesList state={state} />}</StatementsShell>
-    </Allowed>
   );
 }

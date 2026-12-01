@@ -196,11 +196,11 @@ export function PrintDialog(props: { job: PrintJob | null; onClose: () => void }
                 <span class="text-xs text-red-500">{errorText(templates.error, "Couldn't load the templates.")}</span>
               </Show>
               <span class="text-xs text-muted-foreground">
-                Design them on the{" "}
-                <Link to="/portal/$org/statements/templates" params={{ org: org.slug }} class="underline underline-offset-2 hover:text-foreground">
-                  Templates
-                </Link>{" "}
-                tab.
+                Design them in{" "}
+                <Link to="/portal/$org/banking" hash="templates" params={{ org: org.slug }} class="underline underline-offset-2 hover:text-foreground">
+                  Manage → Bank accounts & templates
+                </Link>
+                .
               </span>
             </label>
 
@@ -228,11 +228,11 @@ export function PrintDialog(props: { job: PrintJob | null; onClose: () => void }
                         when={s().opening_cents !== null}
                         fallback={
                           <p class="text-muted-foreground">
-                            No balances: give the bank account a starting balance on the{" "}
-                            <Link to="/portal/$org/statements/accounts" params={{ org: org.slug }} class="underline underline-offset-2 hover:text-foreground">
-                              Bank accounts
-                            </Link>{" "}
-                            tab.
+                            No balances: give the bank account a starting balance in{" "}
+                            <Link to="/portal/$org/banking" hash="accounts" params={{ org: org.slug }} class="underline underline-offset-2 hover:text-foreground">
+                              Manage → Bank accounts & templates
+                            </Link>
+                            .
                           </p>
                         }
                       >

@@ -35,11 +35,11 @@ export const statLabel = () => STATS.find((s) => s.id === stat())!.label;
 
 export type AmountFigures = { sum: number; in: number; out: number; n: number; min: number; max: number };
 
-/** Amount's figures for `rows`, per currency (rows whose amount can't be read are left out). */
-export function amountFigures(rows: { amount: string; currency: string }[]): [string, AmountFigures][] {
+/** Amount's figures for `rows`, per currency. */
+export function amountFigures(rows: { amount_cents: number; currency: string }[]): [string, AmountFigures][] {
   const by = new Map<string, AmountFigures>();
   for (const t of rows) {
-    const v = amountValue(t.amount);
+    const v = amountValue(t.amount_cents);
     if (!Number.isFinite(v)) continue;
     const f = by.get(t.currency) ?? { sum: 0, in: 0, out: 0, n: 0, min: Infinity, max: -Infinity };
     f.sum += v;

@@ -11,13 +11,44 @@ fn line(date: &str, description: &str, category: Option<&str>, cents: i64) -> Li
     }
 }
 
+/// The header fields the old standard layout started with.
+fn plain_fields() -> Vec<Field> {
+    [
+        ("Organisation", "{org.name}"),
+        ("Account", "{account.name}"),
+        ("Account number", "{account.number}"),
+        ("Period", "{period.from} to {period.to}"),
+        ("Selection", "{selection}"),
+        ("Currency", "{currency}"),
+        ("Generated", "{generated}"),
+    ]
+    .iter()
+    .map(|(label, value)| Field::new(label, value))
+    .collect()
+}
+
+/// Columns with the signed amount and the category.
+fn plain_columns() -> Vec<Column> {
+    use ColumnKey::*;
+    [Date, EffectiveDate, Description, Type, Amount]
+        .into_iter()
+        .map(|key| Column {
+            key,
+            label: key.label().into(),
+        })
+        .collect()
+}
+
 fn header(group_by_type: bool) -> Header {
     Header {
         generated: "2026-11-22".into(),
         title: "Statement".into(),
         subtitle: "Tax year 2024/25".into(),
         footer: "Prepared for SARS".into(),
-        fields: default_fields("standard"),
+        blocks: vec![FieldBlock {
+            fields: plain_fields(),
+            ..FieldBlock::default()
+        }],
         organisation: "Acme Holdings".into(),
         account: AccountInfo {
             name: "House Account".into(),
@@ -30,16 +61,23 @@ fn header(group_by_type: bool) -> Header {
         date_basis: DateBasis::Transaction,
         selection: vec!["Tax year: 2024/25".into()],
         options: Options {
-            columns: default_columns("standard"),
+            columns: plain_columns(),
             group_by_type,
             summary: true,
             running_balance: false,
-            paper: "a4".into(),
             margin_top_mm: 18,
             margin_bottom_mm: 22,
-            date_style: DateStyle::Short,
+            margin_left_mm: 18,
+            margin_right_mm: 18,
+            date_format: DEFAULT_DATE_FORMAT.into(),
+            font: DEFAULT_FONT.into(),
+            logo_position: DEFAULT_LOGO_POSITION.into(),
+            logo_keep_aspect: true,
+            table_heading_color: None,
+            text_styles: TextStyles::default(),
+            table_shading_color: None,
             currency_symbol: String::new(),
-            totals: default_totals("standard"),
+            totals: TotalsOptions::default(),
         },
         logo: None,
         letterhead: None,
@@ -47,17 +85,21 @@ fn header(group_by_type: bool) -> Header {
     }
 }
 
-/// A bank-style header: padded dates, `R`, a stated period and balances.
+/// A new template's header: padded dates, `R`, a stated period and balances.
 fn bank_header(rows_complete: bool) -> Header {
     let mut h = header(false);
-    h.fields = default_fields("bank");
+    h.blocks = starter_blocks();
     h.title = "{account.product}".into();
     h.account.product = Some("Current Account".into());
     h.period = Some(("2024-02-01".into(), "2024-07-31".into()));
-    h.options.date_style = DateStyle::Padded;
+    h.options.date_format = "DD MMM YYYY".into();
     h.options.currency_symbol = "R".into();
-    h.options.columns = default_columns("bank");
-    h.options.totals = default_totals("bank");
+    h.options.columns = starter_columns();
+    h.options.table_heading_color = Some("#1f3b57".into());
+    h.options.text_styles = starter_text_styles();
+    h.options.table_shading_color = Some("#f5f5f5".into());
+    h.options.margin_left_mm = 16;
+    h.options.margin_right_mm = 16;
     h.balances = Some(LedgerBalances {
         opening: 1_000_000,
         closing: 1_000_000 - 1_682_388,
@@ -173,37 +215,37 @@ fn formats() {
 }
 
 #[test]
-fn renders_the_default_template_grouped_and_not() {
+fn renders_grouped_and_not_with_balances_and_without() {
     for grouped in [false, true] {
         let pdf = render(DEFAULT_TEMPLATE, &build(header(grouped), &lines()), vec![]).unwrap();
         assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
         assert!(pdf.len() > 10_000);
     }
-    // With balances and a running balance.
-    let pdf = render(
-        DEFAULT_TEMPLATE,
-        &build(bank_header(true), &lines_by_date()),
-        vec![],
-    )
-    .unwrap();
-    assert!(pdf.starts_with(b"%PDF-"));
+    // With balances, with a running balance and without.
+    for complete in [true, false] {
+        let pdf = render(
+            DEFAULT_TEMPLATE,
+            &build(bank_header(complete), &lines_by_date()),
+            vec![],
+        )
+        .unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
 }
 
 #[test]
-fn renders_summary_without_header_fields() {
-    // The bank layout puts the fields and the summary side by side: either may be missing.
+fn blocks_without_rows_are_left_out() {
+    // The details block's values all come out empty: it goes, and the summary still prints.
     let mut h = bank_header(true);
-    h.fields.clear();
-    let data = build(h, &lines_by_date());
-    assert!(data.fields.is_empty() && !data.summary.is_empty());
-    for layout in [DEFAULT_TEMPLATE, BANK_TEMPLATE] {
-        let pdf = render(layout, &data, vec![]).unwrap();
-        assert!(pdf.starts_with(b"%PDF-"));
-        if let Ok(dir) = std::env::var("PREVIEW_DIR") {
-            let name = if layout == BANK_TEMPLATE { "bank" } else { "standard" };
-            std::fs::write(format!("{dir}/no-fields-{name}.pdf"), pdf).unwrap();
-        }
+    for f in &mut h.blocks[0].fields {
+        f.value = "{account.product}".into();
     }
+    h.account.product = None;
+    let data = build(h, &lines_by_date());
+    assert_eq!(data.blocks.len(), 1);
+    assert_eq!(data.blocks[0].caption, "Summary");
+    let pdf = render(DEFAULT_TEMPLATE, &data, vec![]).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
 }
 
 #[test]
@@ -217,13 +259,19 @@ fn renders_with_no_rows_and_no_options() {
         group_by_type: false,
         summary: false,
         running_balance: true,
-        paper: "us-letter".into(),
         margin_top_mm: 10,
         margin_bottom_mm: 10,
-        date_style: DateStyle::Short,
+        margin_left_mm: 10,
+        margin_right_mm: 10,
+        date_format: DEFAULT_DATE_FORMAT.into(),
+        font: DEFAULT_FONT.into(),
+        logo_position: DEFAULT_LOGO_POSITION.into(),
+        logo_keep_aspect: true,
+        table_heading_color: None,
+        text_styles: TextStyles::default(),
+        table_shading_color: None,
         currency_symbol: String::new(),
         totals: TotalsOptions {
-            summary: vec![],
             table_row: false,
             ..TotalsOptions::default()
         },
@@ -231,23 +279,25 @@ fn renders_with_no_rows_and_no_options() {
     // No title or subtitle either (a letterhead can say what the document is).
     h.title = String::new();
     h.subtitle = String::new();
-    h.fields.clear();
+    h.blocks.clear();
     h.account.number = None;
     h.selection.clear();
     let data = build(h, &[]);
     // No balances, so no running balance; no rows, so no period.
     assert!(!data.options.running_balance);
     assert!(data.period.is_none());
-    for layout in [DEFAULT_TEMPLATE, BANK_TEMPLATE] {
-        let pdf = render(layout, &data, vec![]).unwrap();
-        assert!(pdf.starts_with(b"%PDF-"));
-    }
+    let pdf = render(DEFAULT_TEMPLATE, &data, vec![]).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn fields_fill_in_and_empty_ones_are_left_out() {
     let d = build(header(false), &lines());
-    let labels: Vec<&str> = d.fields.iter().map(|f| f.label.as_str()).collect();
+    let labels: Vec<&str> = d.blocks[0]
+        .fields
+        .iter()
+        .map(|f| f.label.as_str())
+        .collect();
     assert_eq!(
         labels,
         [
@@ -260,16 +310,22 @@ fn fields_fill_in_and_empty_ones_are_left_out() {
             "Generated"
         ]
     );
-    assert_eq!(d.fields[3].value, "1 Mar 2024 to 1 Jul 2024");
+    assert_eq!(d.blocks[0].fields[3].value, "1 Mar 2024 to 1 Jul 2024");
 
     let mut h = header(false);
     h.account.number = None;
     h.selection.clear();
     h.title = "{{Draft}} for {account.holder}".into();
     let d = build(h, &[]);
-    assert!(!d.fields.iter().any(|f| f.label == "Account number"));
+    assert!(
+        !d.blocks[0]
+            .fields
+            .iter()
+            .any(|f| f.label == "Account number")
+    );
     assert_eq!(
-        d.fields
+        d.blocks[0]
+            .fields
             .iter()
             .find(|f| f.label == "Selection")
             .unwrap()
@@ -288,7 +344,8 @@ fn balances_formats_and_running_balance() {
     let d = build(bank_header(true), &lines_by_date());
     assert_eq!(d.title, "Current Account");
     let value = |label: &str| {
-        d.fields
+        d.blocks[0]
+            .fields
             .iter()
             .find(|f| f.label == label)
             .unwrap()
@@ -338,10 +395,7 @@ fn balances_formats_and_running_balance() {
 
     assert_eq!(format_money(-4_095_720, "R"), "−R 40,957.20");
     assert_eq!(format_money(5, " "), "0.05");
-    assert_eq!(
-        date_label_in("2026-10-04", DateStyle::Padded),
-        "04 Oct 2026"
-    );
+    assert_eq!(format_date("2026-10-04", "DD MMM YYYY"), "04 Oct 2026");
 }
 
 #[test]
@@ -356,7 +410,7 @@ fn columns_are_dropped_when_they_cannot_print() {
     // Grouped: no type column; no balances: no balance column.
     use ColumnKey::*;
     assert_eq!(keys, [Date, EffectiveDate, Description, Amount]);
-    // Every layout renders any set of columns, grouped or not.
+    // Any set of columns renders, grouped or not.
     let mut h = bank_header(true);
     h.options.columns = COLUMN_KEYS
         .iter()
@@ -365,12 +419,10 @@ fn columns_are_dropped_when_they_cannot_print() {
             label: label.into(),
         })
         .collect();
-    for layout in [DEFAULT_TEMPLATE, BANK_TEMPLATE] {
-        for grouped in [false, true] {
-            let mut h = h.clone();
-            h.options.group_by_type = grouped;
-            assert!(render(layout, &build(h, &lines_by_date()), vec![]).is_ok());
-        }
+    for grouped in [false, true] {
+        let mut h = h.clone();
+        h.options.group_by_type = grouped;
+        assert!(render(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).is_ok());
     }
 }
 
@@ -395,80 +447,522 @@ fn the_period_can_go_by_effective_date() {
 }
 
 #[test]
-fn summary_figures_follow_the_template() {
-    // Without balances, the balance figures drop out; labels fill in.
-    let d = build(header(false), &lines());
-    let keys: Vec<&str> = d.summary.iter().map(|f| f.key).collect();
-    assert_eq!(keys, ["count", "money_in", "money_out", "net"]);
-    assert_eq!(d.summary[2].value, "59,550.04");
-
+fn variables_for_a_summary() {
+    let value = |d: &StatementData, label: &str| {
+        d.blocks
+            .iter()
+            .flat_map(|b| &b.fields)
+            .find(|f| f.label == label)
+            .map(|f| f.value.clone())
+    };
+    // The starter summary: money out without its minus sign; balances with the currency.
     let mut h = bank_header(true);
-    h.options.totals.summary = vec![
-        SummaryItem {
-            key: SummaryKey::ClosingBalance,
-            label: "Balance on {period.to}".into(),
-        },
-        SummaryItem {
-            key: SummaryKey::MoneyOut,
-            label: "Spent".into(),
-        },
-    ];
+    h.blocks[1].caption = "As at {period.to}".into();
     h.options.totals.table_row_label = "Total for {account.name}".into();
     let d = build(h, &lines_by_date());
-    assert_eq!(
-        d.summary,
-        [
-            SummaryFigure {
-                key: "closing_balance",
-                label: "Balance on 31 Jul 2024".into(),
-                value: "−R 6,823.88".into(),
-            },
-            SummaryFigure {
-                key: "money_out",
-                label: "Spent".into(),
-                value: "R 59,550.04".into(),
-            },
-        ]
-    );
+    assert_eq!(d.blocks[1].caption, "As at 31 Jul 2024");
+    assert!(d.blocks[1].figures);
+    assert_eq!(value(&d, "Money out").as_deref(), Some("R 59,550.04"));
+    assert_eq!(value(&d, "Money in").as_deref(), Some("R 42,726.16"));
+    assert_eq!(value(&d, "Closing balance").as_deref(), Some("−R 6,823.88"));
+    assert_eq!(value(&d, "Transactions").as_deref(), Some("126"));
     assert_eq!(d.options.totals.table_row_label, "Total for House Account");
 
-    // Every layout renders with no summary, no totals row and no subtotals.
-    for layout in [DEFAULT_TEMPLATE, BANK_TEMPLATE] {
-        for grouped in [false, true] {
-            let mut h = bank_header(true);
-            h.options.group_by_type = grouped;
-            h.options.totals = TotalsOptions {
-                summary: vec![],
-                table_row: false,
-                subtotals: false,
-                ..TotalsOptions::default()
-            };
-            assert!(render(layout, &build(h, &lines_by_date()), vec![]).is_ok());
+    // Without a starting balance, balance rows drop out (in every block); the rest stay.
+    let mut h = bank_header(true);
+    h.balances = None;
+    let d = build(h, &lines_by_date());
+    for label in ["Opening balance", "Closing balance", "Available balance"] {
+        assert_eq!(value(&d, label), None, "{label}");
+    }
+    assert_eq!(value(&d, "Money in").as_deref(), Some("R 42,726.16"));
+
+    // It renders with no blocks, no totals row and no subtotals.
+    for grouped in [false, true] {
+        let mut h = bank_header(true);
+        h.options.group_by_type = grouped;
+        h.blocks.clear();
+        h.options.totals = TotalsOptions {
+            table_row: false,
+            subtotals: false,
+            ..TotalsOptions::default()
+        };
+        assert!(render(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).is_ok());
+    }
+}
+
+#[test]
+fn date_formats() {
+    let f = |p: &str| format_date("2026-10-04", p);
+    assert_eq!(f("D MMM YYYY"), "4 Oct 2026");
+    assert_eq!(f("DD/MM/YY"), "04/10/26");
+    assert_eq!(f("YYYY-MM-DD"), "2026-10-04");
+    assert_eq!(f("dddd, D MMMM YYYY"), "Sunday, 4 October 2026");
+    assert_eq!(f("ddd DD MMM"), "Sun 04 Oct");
+    assert_eq!(f("M/D"), "10/4");
+    // Text in brackets prints as it is, token letters and all.
+    assert_eq!(f("[Day] D [of] MMMM"), "Day 4 of October");
+    // Weekdays across months, years and a leap day.
+    assert_eq!(format_date("2024-02-29", "ddd"), "Thu");
+    assert_eq!(format_date("2025-01-01", "dddd"), "Wednesday");
+    assert_eq!(format_date("2000-03-01", "ddd"), "Wed");
+    // Not a date, or a pattern that can't be used: the date as it is.
+    assert_eq!(format_date("nope", "D MMM"), "nope");
+    assert_eq!(format_date("2026-10-04", "[D"), "2026-10-04");
+    assert!(check_date_format("DD MMM YYYY").is_ok());
+    for bad in ["", "  ", "[unclosed", "no date here", &"D".repeat(41)] {
+        assert!(check_date_format(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The families of every piece of text in `frame` (and the frames in it).
+fn text_fonts(frame: &typst::layout::Frame, out: &mut std::collections::HashSet<String>) {
+    use typst::layout::FrameItem;
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Text(t) => {
+                out.insert(t.font.info().family.clone());
+            }
+            FrameItem::Group(g) => text_fonts(&g.frame, out),
+            _ => {}
         }
     }
 }
 
 #[test]
-fn every_layout_prints_the_provenance() {
-    for (name, _) in LAYOUTS {
-        assert!(layout_source(name).contains("data.provenance"), "{name}");
+fn the_logo_goes_where_the_template_says() {
+    let logo = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#1e3a5f"/></svg>"##;
+    // The logo's left and right edges, as shares of the page's width, and its width and height in pt.
+    let placed = |position: &str, title: &str, keep_aspect: bool| {
+        let mut h = header(false);
+        h.logo = Some("logo.svg".into());
+        h.title = title.into();
+        h.options.logo_position = position.into();
+        h.options.logo_keep_aspect = keep_aspect;
+        let doc = pages(
+            DEFAULT_TEMPLATE,
+            &build(h, &lines()),
+            vec![Asset {
+                name: "logo.svg".into(),
+                bytes: logo.to_vec(),
+            }],
+        )
+        .unwrap();
+        let page = &doc.pages()[0].frame;
+        let (x, size) =
+            image_x(page, typst::layout::Point::zero()).expect("the logo is on the page");
+        let width = page.width().to_pt();
+        (
+            x.to_pt() / width,
+            (x + size.x).to_pt() / width,
+            size.x.to_pt(),
+            size.y.to_pt(),
+        )
+    };
+    let edges = |position: &str, title: &str| {
+        let (l, r, _, _) = placed(position, title, true);
+        (l, r)
+    };
+    for title in ["Statement", ""] {
+        // Against the left margin, centred, against the right margin (the margins are about 8%).
+        let (l, _) = edges("left", title);
+        let (cl, cr) = edges("center", title);
+        let (_, r) = edges("right", title);
+        assert!(l < 0.1, "left: {l}");
+        assert!(((cl + cr) / 2.0 - 0.5).abs() < 0.01, "centre: {cl}..{cr}");
+        assert!(r > 0.9, "right: {r}");
+        // Across the page: both margins. Keeping its proportions (3:1), its height follows the
+        // width; stretched, it's the usual logo height, 15 mm (42.5 pt).
+        let (sl, sr, w, h) = placed("stretch", title, true);
+        assert!(sl < 0.1 && sr > 0.9, "stretch: {sl}..{sr}");
+        assert!((w / h - 3.0).abs() < 0.01, "kept proportions: {w} x {h}");
+        let (_, _, w, h) = placed("stretch", title, false);
+        assert!(
+            w / h > 5.0 && (42.0..43.0).contains(&h),
+            "stretched: {w} x {h}"
+        );
+    }
+}
+
+/// Where the first image in `frame` starts (from the page's left) and how wide it is.
+fn image_x(
+    frame: &typst::layout::Frame,
+    at: typst::layout::Point,
+) -> Option<(typst::layout::Abs, typst::layout::Size)> {
+    use typst::layout::FrameItem;
+    for (pos, item) in frame.items() {
+        match item {
+            FrameItem::Image(_, size, _) => return Some((at.x + pos.x, *size)),
+            FrameItem::Group(g) => {
+                if let Some(x) = image_x(&g.frame, at + *pos) {
+                    return Some(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn colours_are_checked_and_heading_text_reads_on_its_fill() {
+    assert_eq!(normalize_color("#1F3B57").as_deref(), Some("#1f3b57"));
+    assert_eq!(normalize_color("abc").as_deref(), Some("#aabbcc"));
+    for bad in ["", "#12345", "#gggggg", "navy", "#1f3b57ff"] {
+        assert_eq!(normalize_color(bad), None, "{bad:?}");
+    }
+    // Dark fills get white text, light ones black.
+    for (fill, text) in [
+        ("#1f3b57", "#ffffff"),
+        ("#000000", "#ffffff"),
+        ("#c0392b", "#ffffff"),
+        ("#ffffff", "#000000"),
+        ("#f5f5f5", "#000000"),
+        ("#ffd700", "#000000"),
+        ("#3498db", "#000000"),
+    ] {
+        assert_eq!(contrast_text(fill), Some(text), "{fill}");
+    }
+    let d = build(bank_header(true), &lines_by_date());
+    assert_eq!(d.heading_text.as_deref(), Some("#ffffff"));
+    // It renders with colours, and without.
+    for (heading, shading) in [(Some("#ffd700"), Some("#eef6ff")), (None, None)] {
+        let mut h = bank_header(true);
+        h.options.table_heading_color = heading.map(Into::into);
+        h.options.table_shading_color = shading.map(Into::into);
+        assert!(render(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).is_ok());
     }
 }
 
 #[test]
-fn renders_the_bank_layout() {
-    for complete in [true, false] {
-        let pdf = render(
-            BANK_TEMPLATE,
-            &build(bank_header(complete), &lines_by_date()),
-            vec![],
-        )
-        .unwrap();
-        assert!(pdf.starts_with(b"%PDF-"));
+fn each_piece_of_text_takes_its_style() {
+    let mut h = bank_header(true);
+    // The first field: its label bold in red, its value italic in a monospaced font.
+    let f = &mut h.blocks[0].fields[0];
+    f.label_style = TextStyle {
+        bold: true,
+        color: "#c0392b".into(),
+        ..TextStyle::label()
+    };
+    f.value_style = TextStyle {
+        italic: true,
+        font: "DejaVu Sans Mono".into(),
+        ..TextStyle::default()
+    };
+    h.blocks[0].caption = "About {account.name}".into();
+    h.blocks[0].caption_style.color = "#1f3b57".into();
+    h.options.text_styles.title.font = "Liberation Sans".into();
+    h.options.text_styles.subtitle.italic = true;
+    h.subtitle = "For the year".into();
+    h.blocks[0]
+        .fields
+        .retain(|f| !f.value.contains("balance.closing"));
+    let d = build(h, &lines_by_date());
+    assert_eq!(d.blocks[0].caption, "About House Account");
+    let doc = pages(DEFAULT_TEMPLATE, &d, vec![]).unwrap();
+    let mut found = Vec::new();
+    text_styles(&doc.pages()[0].frame, &mut found);
+    let of = |needle: &str| {
+        found
+            .iter()
+            .find(|t| t.text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} isn't on the page"))
+    };
+    let label = of("Account holder");
+    assert!(label.weight > 500 && !label.italic && label.fill == "#c0392b");
+    let value = of("Mr J Smith");
+    assert!(
+        value.weight < 500 && value.italic && value.font == "DejaVu Sans Mono",
+        "{} {} {} {}",
+        value.text,
+        value.weight,
+        value.italic,
+        value.font
+    );
+    // The other fields keep the usual look: muted labels, bold values.
+    let other = of("Account number");
+    assert!(other.weight < 500 && other.fill == MUTED);
+    assert!(of("123456789").weight > 500);
+    assert_eq!(of("About").fill, "#1f3b57");
+    assert_eq!(of("Current").font, "Liberation Sans");
+    assert!(of("For the year").italic);
+    // The summary's figures (first on the page: the fields have no closing balance here): the
+    // closing balance bold, the rest not.
+    assert!(of("6,823.88").weight > 500);
+    assert!(of("42,726.16").weight < 500);
+}
+
+#[test]
+fn a_block_of_figures_lines_its_values_up_on_the_right() {
+    // The summary: "126" (transactions) under "R 42,726.16" (money in).
+    let starts = |figures: bool| {
+        let mut h = bank_header(true);
+        h.blocks[1].figures = figures;
+        let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+        let x = |needle| {
+            text_x(&doc.pages()[0].frame, Default::default(), needle)
+                .unwrap()
+                .to_pt()
+        };
+        (x("42,726.16"), x("126"))
+    };
+    let (money, count) = starts(true);
+    assert!(count > money + 20.0, "on the right: {money} {count}");
+    let (money, count) = starts(false);
+    // On the left: both start at the column's left edge.
+    assert!((count - money).abs() < 0.5, "on the left: {money} {count}");
+}
+
+#[test]
+fn blocks_take_their_box() {
+    // Any border, fill and padding renders, and padding moves the fields in.
+    let x = |frame: BoxStyle| {
+        let mut h = bank_header(true);
+        h.blocks[0].frame = frame;
+        let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+        text_x(&doc.pages()[0].frame, Default::default(), "Account holder")
+            .unwrap()
+            .to_pt()
+    };
+    let none = x(BoxStyle::default());
+    let padded = x(BoxStyle {
+        border_color: Some("#c0392b".into()),
+        border_pt: 4.0,
+        fill: Some("#eef6ff".into()),
+        padding_pt: MAX_PADDING_PT,
+    });
+    assert!(
+        (padded - none - MAX_PADDING_PT as f64).abs() < 0.5,
+        "{none} -> {padded}"
+    );
+}
+
+#[test]
+fn styles_are_checked() {
+    let mut ok = TextStyle {
+        color: "ABC".into(),
+        size: 48.0,
+        ..TextStyle::default()
+    };
+    assert!(ok.check().is_ok());
+    assert_eq!(ok.color, "#aabbcc");
+    for bad in [
+        TextStyle {
+            font: "Comic Sans MS".into(),
+            ..TextStyle::default()
+        },
+        TextStyle {
+            size: 9.25,
+            ..TextStyle::default()
+        },
+        TextStyle {
+            size: 4.5,
+            ..TextStyle::default()
+        },
+        TextStyle {
+            size: f64::NAN,
+            ..TextStyle::default()
+        },
+        TextStyle {
+            color: "red".into(),
+            ..TextStyle::default()
+        },
+    ] {
+        assert!(bad.clone().check().is_err(), "{bad:?}");
     }
-    // Grouped data is flattened.
-    let pdf = render(BANK_TEMPLATE, &build(header(true), &lines()), vec![]).unwrap();
-    assert!(pdf.starts_with(b"%PDF-"));
+    let mut frame = BoxStyle {
+        border_color: Some(" #AFAFAF ".into()),
+        fill: Some("".into()),
+        ..BoxStyle::default()
+    };
+    assert!(frame.check().is_ok());
+    assert_eq!(
+        (frame.border_color.as_deref(), frame.fill),
+        (Some("#afafaf"), None)
+    );
+    for bad in [
+        BoxStyle {
+            border_pt: 0.3,
+            ..BoxStyle::default()
+        },
+        BoxStyle {
+            border_pt: 5.0,
+            ..BoxStyle::default()
+        },
+        BoxStyle {
+            padding_pt: MAX_PADDING_PT + 1,
+            ..BoxStyle::default()
+        },
+        BoxStyle {
+            fill: Some("grey".into()),
+            ..BoxStyle::default()
+        },
+    ] {
+        assert!(bad.clone().check().is_err(), "{bad:?}");
+    }
+    let mut block = FieldBlock {
+        gap_pt: MAX_GAP_PT + 1,
+        ..FieldBlock::default()
+    };
+    assert!(block.check().is_err());
+    block.gap_pt = MAX_GAP_PT;
+    assert!(block.check().is_ok());
+    let mut sizes = TextStyles {
+        table_rows_size: 4.0,
+        ..TextStyles::default()
+    };
+    assert!(sizes.check().unwrap_err().contains("table rows"));
+    sizes.table_rows_size = 7.5;
+    assert!(sizes.check().is_ok());
+}
+
+#[test]
+fn the_gap_moves_header_values_away_from_their_labels() {
+    let value_x = |gap_pt| {
+        let mut h = bank_header(true);
+        h.blocks[0].gap_pt = gap_pt;
+        let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+        text_x(&doc.pages()[0].frame, Default::default(), "Smith")
+            .expect("the account holder prints")
+            .to_pt()
+    };
+    let (near, far) = (value_x(0), value_x(60));
+    assert!((far - near - 60.0).abs() < 0.5, "{near} -> {far}");
+}
+
+#[test]
+fn the_side_margins_are_the_templates() {
+    let x = |left, right| {
+        let mut h = bank_header(true);
+        h.options.margin_left_mm = left;
+        h.options.margin_right_mm = right;
+        let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+        let frame = &doc.pages()[0].frame;
+        // The footer's page number sits against the right margin.
+        let page_no = text_x(frame, Default::default(), "Page").expect("page number");
+        let left = text_x(frame, Default::default(), "Account").expect("a field label");
+        (left.to_mm(), (frame.width() - page_no).to_mm())
+    };
+    let (l1, r1) = x(10, 10);
+    let (l2, r2) = x(40, 30);
+    assert!((l2 - l1 - 30.0).abs() < 0.5, "left: {l1} -> {l2}");
+    assert!((r2 - r1 - 20.0).abs() < 0.5, "right: {r1} -> {r2}");
+}
+
+#[test]
+fn text_sizes_are_the_templates() {
+    let mut h = bank_header(true);
+    h.options.text_styles.title.size = 30.0;
+    h.options.text_styles.footer.size = 6.5;
+    h.options.text_styles.table_heading_size = 11.0;
+    h.options.text_styles.table_rows_size = 7.0;
+    h.blocks[0].fields[0].value_style.size = 12.5;
+    let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+    let frame = &doc.pages()[0].frame;
+    // A piece of each: the title, a header field value, a column heading, a row, the footer.
+    for (needle, size) in [
+        ("Current", 30.0),
+        ("Smith", 12.5),
+        ("123456789", 9.5),
+        ("Balance", 11.0),
+        ("HOMEL", 7.0),
+        ("Page", 6.5),
+    ] {
+        let got = text_size(frame, needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        assert!((got - size).abs() < 0.01, "{needle}: {got} pt, not {size}");
+    }
+}
+
+/// The size of the first piece of text in `frame` containing `needle`, in points.
+fn text_size(frame: &typst::layout::Frame, needle: &str) -> Option<f64> {
+    use typst::layout::FrameItem;
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Text(t) if t.text.contains(needle) => return Some(t.size.to_pt()),
+            FrameItem::Group(g) => {
+                if let Some(s) = text_size(&g.frame, needle) {
+                    return Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the first piece of text in `frame` containing `needle` starts, across the page.
+fn text_x(
+    frame: &typst::layout::Frame,
+    at: typst::layout::Point,
+    needle: &str,
+) -> Option<typst::layout::Abs> {
+    use typst::layout::FrameItem;
+    for (pos, item) in frame.items() {
+        match item {
+            FrameItem::Text(t) if t.text.contains(needle) => return Some(at.x + pos.x),
+            FrameItem::Group(g) => {
+                if let Some(x) = text_x(&g.frame, at + *pos, needle) {
+                    return Some(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A piece of text on a page, and how it looks.
+struct Seen {
+    text: String,
+    font: String,
+    weight: u16,
+    italic: bool,
+    /// `#rrggbb`.
+    fill: String,
+}
+
+/// Each piece of text in `frame`.
+fn text_styles(frame: &typst::layout::Frame, out: &mut Vec<Seen>) {
+    use typst::layout::FrameItem;
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Text(t) => {
+                let info = t.font.info();
+                let fill = match &t.fill {
+                    typst::visualize::Paint::Solid(c) => c.to_hex().to_string(),
+                    other => format!("{other:?}"),
+                };
+                out.push(Seen {
+                    text: t.text.to_string(),
+                    font: info.family.clone(),
+                    weight: info.variant.weight.to_number(),
+                    italic: info.variant.style != typst::text::FontStyle::Normal,
+                    fill,
+                });
+            }
+            FrameItem::Group(g) => text_styles(&g.frame, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn every_font_is_there_and_renders() {
+    for (family, _) in FONTS {
+        assert!(crate::has_font(family), "{family} isn't loaded");
+        let mut h = bank_header(true);
+        h.options.font = family.into();
+        let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+        // The text really is set in it (Typst falls back silently for an unknown family).
+        let mut used = std::collections::HashSet::new();
+        text_fonts(&doc.pages()[0].frame, &mut used);
+        assert!(used.contains(family), "{family} isn't used: {used:?}");
+    }
+}
+
+#[test]
+fn the_template_prints_the_provenance() {
+    assert!(DEFAULT_TEMPLATE.contains("data.provenance"));
 }
 
 #[test]
@@ -553,8 +1047,8 @@ fn letterhead_goes_behind_the_pages() {
     assert!(pdf.starts_with(b"%PDF-"));
 }
 
-/// Writes every page of the default template (grouped and on a letterhead, and not) and of the
-/// bank layout as PNGs to `PREVIEW_DIR`, to look
+/// Writes every page of the template (grouped and on a letterhead, and not, a new template's
+/// look, and some others) as PNGs to `PREVIEW_DIR`, to look
 /// at: `PREVIEW_DIR=/tmp/x cargo test -p statements-pdf preview -- --ignored`.
 #[test]
 #[ignore]
@@ -581,12 +1075,60 @@ fn preview() {
         write_pages(&dir, if grouped { "grouped" } else { "flat" }, &doc);
     }
     let doc = pages(
-        BANK_TEMPLATE,
+        DEFAULT_TEMPLATE,
         &build(bank_header(true), &lines_by_date()),
         vec![],
     )
     .unwrap();
-    write_pages(&dir, "bank", &doc);
+    write_pages(&dir, "starter", &doc);
+    // With its logo centred.
+    let mut h = header(false);
+    h.logo = Some("logo.svg".into());
+    h.options.logo_position = "center".into();
+    let logo_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" rx="6" fill="#1e3a5f"/><text x="60" y="26" font-size="16" text-anchor="middle" fill="white" font-family="sans-serif">ACME</text></svg>"##;
+    let doc = pages(
+        DEFAULT_TEMPLATE,
+        &build(h, &lines()),
+        vec![Asset {
+            name: "logo.svg".into(),
+            bytes: logo_svg.to_vec(),
+        }],
+    )
+    .unwrap();
+    write_pages(&dir, "centre-logo", &doc);
+    // With table colours.
+    let mut h = header(false);
+    h.options.table_heading_color = Some("#7b2d26".into());
+    h.options.table_shading_color = Some("#f7f1ea".into());
+    let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines()), vec![]).unwrap();
+    write_pages(&dir, "standard-colours", &doc);
+    // A styled header fields block: a caption, a red border, italic labels.
+    let mut h = bank_header(true);
+    h.blocks[0] = FieldBlock {
+        caption: "Account details".into(),
+        caption_style: TextStyle {
+            color: "#7b2d26".into(),
+            ..TextStyle::bold(11.0)
+        },
+        frame: BoxStyle {
+            border_color: Some("#7b2d26".into()),
+            border_pt: 1.0,
+            fill: None,
+            padding_pt: 12,
+        },
+        gap_pt: 40,
+        ..h.blocks[0].clone()
+    };
+    for f in &mut h.blocks[0].fields {
+        f.label_style.italic = true;
+    }
+    let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+    write_pages(&dir, "header-style", &doc);
+    // In a sans serif font.
+    let mut h = bank_header(true);
+    h.options.font = "Liberation Sans".into();
+    let doc = pages(DEFAULT_TEMPLATE, &build(h, &lines_by_date()), vec![]).unwrap();
+    write_pages(&dir, "sans", &doc);
 }
 
 fn write_pages(dir: &str, name: &str, doc: &PagedDocument) {

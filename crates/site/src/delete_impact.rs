@@ -294,7 +294,7 @@ mod tests {
         )
         .await;
         exec(&db, "INSERT INTO statement_uploads (id, org_id, account_id, format, filename, sha256, rows_parsed, rows_new, rows_updated, document_id, uploaded_by) VALUES (1, 1, 1, 'sb_csv', 's.csv', 'x', 2, 2, 0, 1, 1)").await;
-        exec(&db, "INSERT INTO statement_transactions (id, org_id, account_id, txn_id, date, amount, description, currency) VALUES (1, 1, 1, 1, '2027-01-01', '1', 'a', 'ZAR'), (2, 1, 1, 2, '2027-01-02', '2', 'b', 'ZAR')").await;
+        exec(&db, "INSERT INTO statement_transactions (id, org_id, account_id, txn_id, date, amount_cents, description, currency) VALUES (1, 1, 1, 1, '2027-01-01', 100, 'a', 'ZAR'), (2, 1, 1, 2, '2027-01-02', 200, 'b', 'ZAR')").await;
         exec(&db, "INSERT INTO statement_upload_transactions (upload_id, transaction_id, position) VALUES (1, 1, 0), (1, 2, 1)").await;
         exec(&db, "INSERT INTO statement_transaction_documents (transaction_id, document_id) VALUES (1, 1)").await;
         exec(

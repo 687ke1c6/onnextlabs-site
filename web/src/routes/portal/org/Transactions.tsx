@@ -1,41 +1,37 @@
-import { createContext, createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createResource, createSignal, For, on, Show, useContext } from "solid-js";
 import { Link } from "@tanstack/solid-router";
 import type { ColumnDef } from "@tanstack/solid-table";
 import CalendarClock from "lucide-solid/icons/calendar-clock";
 import Check from "lucide-solid/icons/check";
-import ChevronLeft from "lucide-solid/icons/chevron-left";
-import Ellipsis from "lucide-solid/icons/ellipsis";
 import ChevronUp from "lucide-solid/icons/chevron-up";
 import Hand from "lucide-solid/icons/hand";
 import Paperclip from "lucide-solid/icons/paperclip";
 import PencilLine from "lucide-solid/icons/pencil-line";
 import Printer from "lucide-solid/icons/printer";
-import Settings2 from "lucide-solid/icons/settings-2";
 import Split from "lucide-solid/icons/split";
-import X from "lucide-solid/icons/x";
 import { DataGrid, distinct, type GridColumnMeta, type GridView, pickFilter, ToggleButton } from "~/components/DataGrid";
 import { Menu, menuItemClass, useMenu } from "~/components/ui/menu";
 import { can } from "~/lib/orgs";
-import { applyChips, type Chip, fetchFilterGroups, type FilterGroup, groupChips } from "~/lib/quickFilters";
+import { toggledInWords } from "~/lib/quickFilters";
 import {
   amountValue,
   dateBasis,
-  dayOf,
-  fetchOrgTransactions,
+  queryTransactions,
   fetchTypes,
   formatAmount,
+  formatCents,
   formatDate,
   formatMoney,
   isNegative,
   ledgerOrder,
   type OrgTransaction,
-  runningBalances,
   setRowType,
 } from "~/lib/statements";
 import { cn, selectValue, settled } from "~/lib/utils";
 import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
 import { type PrintJob, PrintDialog } from "~/routes/portal/org/PrintDialog";
+import { QuickFilterMenu, useQuickFilters } from "~/routes/portal/org/QuickFilterMenu";
 import { amountFigures, chooseStat, formatFigure, type Stat, STATS, stat, statLabel, statValue } from "~/lib/amountStat";
 import { RowPanel, RowsPanel } from "~/routes/portal/org/RowPanel";
 import { type AccountState, StatementsShell } from "~/routes/portal/org/StatementsShell";
@@ -58,25 +54,25 @@ const monthOptions = (rows: OrgTransaction[]) =>
 const BALANCE_SLOT = null;
 
 /**
- * The balance after each row (see `runningBalances`): over all the account's rows, whatever the
- * grid filters, so a filtered row still shows the account's true balance.
+ * The balance after each row, as the server worked it out over all the account's rows (whatever
+ * the filters), so a filtered row still shows the account's true balance.
  */
-const balanceColumn = (balances: () => Map<number, number>): ColumnDef<OrgTransaction, any> => ({
+const balanceColumn: ColumnDef<OrgTransaction, any> = {
   id: "balance",
-  accessorFn: (t) => balances().get(t.id) ?? null,
+  accessorFn: (t) => t.balance_cents,
   header: "Balance",
   cell: (c) => (
-    <Show when={balances().has(c.row.original.id)} fallback={<span class="text-muted-foreground/50">—</span>}>
-      <span class="whitespace-nowrap font-mono tabular-nums text-muted-foreground">{formatMoney(balances().get(c.row.original.id)!)}</span>
+    <Show when={c.row.original.balance_cents !== null} fallback={<span class="text-muted-foreground/50">—</span>}>
+      <span class="whitespace-nowrap font-mono tabular-nums text-muted-foreground">{formatMoney(c.row.original.balance_cents!)}</span>
     </Show>
   ),
   sortingFn: "basic",
   meta: { width: "w-36", align: "right", label: "Balance (running)" } satisfies Meta,
-});
+};
 
-/** The grid's columns, with Balance only when there are balances to show. */
-const columnsFor = (balances: (() => Map<number, number>) | null): ColumnDef<OrgTransaction, any>[] =>
-  allColumns.flatMap((c) => (c === BALANCE_SLOT ? (balances ? [balanceColumn(balances)] : []) : [c]));
+/** The grid's columns, with Balance only when the account has balances to show. */
+const columnsFor = (withBalance: boolean): ColumnDef<OrgTransaction, any>[] =>
+  allColumns.flatMap((c) => (c === BALANCE_SLOT ? (withBalance ? [balanceColumn] : []) : [c]));
 
 // Order and balances always go by the transaction date, as the bank's statement does, so the balance
 // matches it. Month is always the applied date's: the effective date if there is one, else the date.
@@ -137,11 +133,11 @@ const allColumns: (ColumnDef<OrgTransaction, any> | typeof BALANCE_SLOT)[] = [
   },
   {
     id: "amount",
-    accessorFn: (t) => amountValue(t.amount),
+    accessorFn: (t) => amountValue(t.amount_cents),
     header: "Amount",
     cell: (c) => (
-      <span class={cn("whitespace-nowrap font-mono tabular-nums", isNegative(c.row.original.amount) ? "" : "text-emerald-600 dark:text-emerald-400")}>
-        {formatAmount(c.row.original.amount)}
+      <span class={cn("whitespace-nowrap font-mono tabular-nums", isNegative(c.row.original.amount_cents) ? "" : "text-emerald-600 dark:text-emerald-400")}>
+        {formatAmount(c.row.original.amount_cents)}
       </span>
     ),
     sortingFn: "basic",
@@ -335,172 +331,33 @@ function NoTransactions() {
   );
 }
 
-function readActive(key: string): Set<string> {
-  try {
-    const saved = JSON.parse(localStorage.getItem(key) ?? "[]");
-    return new Set(Array.isArray(saved) ? saved.filter((x): x is string => typeof x === "string") : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function writeActive(key: string, active: Set<string>) {
-  try {
-    localStorage.setItem(key, JSON.stringify([...active]));
-  } catch {
-    // storage blocked: just don't remember
-  }
-}
-
-/**
- * The quick filters, in a "⋯" menu by the grid's Columns button: the groups, each opening a
- * panel of its toggles. Within a group, toggled filters combine with OR; groups with AND. The
- * button shows how many are on. Toggles keep the menu open; Escape or a click outside closes it.
- */
-function QuickFilterMenu(props: {
-  groups: { group: FilterGroup; chips: Chip[] }[];
-  active: Set<string>;
-  onToggle: (id: string) => void;
-  onClear: () => void;
-}) {
-  const org = useOrg();
-  const [open, setOpen] = createSignal(false);
-  // The group whose toggles are showing.
-  const [shown, setShown] = createSignal<string | null>(null);
-  let root!: HTMLDivElement;
-  let button!: HTMLButtonElement;
-
-  const activeChips = () => props.groups.flatMap((g) => g.chips.filter((c) => props.active.has(c.id)));
-  const onIn = (g: { chips: Chip[] }) => g.chips.filter((c) => props.active.has(c.id)).length;
-  const close = (refocus = false) => {
-    setOpen(false);
-    setShown(null);
-    if (refocus) button.focus();
-  };
-
-  const onPointerDown = (e: PointerEvent) => {
-    if (open() && !root.contains(e.target as Node)) close();
-  };
-  document.addEventListener("pointerdown", onPointerDown);
-  onCleanup(() => document.removeEventListener("pointerdown", onPointerDown));
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || !open()) return;
-    e.preventDefault();
-    // Escape steps back: the group's panel first, then the menu.
-    if (shown()) setShown(null);
-    else close(true);
-  };
-
-  const panel = "absolute z-30 w-60 rounded-lg border border-border bg-background p-1 text-foreground shadow-xl";
-  const item =
-    "flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent";
-
-  return (
-    <div ref={root} class="relative" onKeyDown={onKeyDown}>
-      <button
-        ref={button}
-        type="button"
-        aria-haspopup="menu"
-        aria-expanded={open()}
-        aria-label="Quick filters"
-        title={activeChips().length ? `Quick filters: ${activeChips().map((c) => c.label).join(", ")}` : "Quick filters"}
-        onClick={() => (open() ? close() : setOpen(true))}
-        class={cn(
-          "relative inline-flex h-9 w-9 items-center justify-center rounded-md border text-sm hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          activeChips().length ? "border-primary text-foreground" : "border-input",
-        )}
-      >
-        <Ellipsis size={16} />
-        <Show when={activeChips().length}>
-          <span class="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
-            {activeChips().length}
-          </span>
-        </Show>
-      </button>
-
-      <Show when={open()}>
-        <div role="menu" aria-label="Quick filters" class={cn(panel, "right-0 top-full mt-1")}>
-          <p class="px-2.5 pb-1 pt-2 text-xs font-medium text-muted-foreground">Quick filters</p>
-          <For
-            each={props.groups}
-            fallback={<p class="px-2.5 py-2 text-sm text-muted-foreground">None set up yet.</p>}
-          >
-            {(g) => (
-              <div class="relative">
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-haspopup="menu"
-                  aria-expanded={shown() === g.group.name}
-                  onClick={() => setShown(shown() === g.group.name ? null : g.group.name)}
-                  class={cn(item, shown() === g.group.name && "bg-accent")}
-                >
-                  <ChevronLeft size={14} class="text-muted-foreground" />
-                  <span class="min-w-0 flex-1 truncate">{g.group.name}</span>
-                  <Show when={onIn(g)}>
-                    <span class="rounded-full bg-primary px-1.5 text-[10px] font-semibold text-primary-foreground">{onIn(g)}</span>
-                  </Show>
-                </button>
-                {/* The group's toggles, to the left (the menu sits at the grid's right edge). */}
-                <Show when={shown() === g.group.name}>
-                  <div role="menu" aria-label={g.group.name} class={cn(panel, "right-full top-0 mr-1 max-h-80 overflow-y-auto")}>
-                    <p class="px-2.5 pb-1 pt-2 text-xs font-medium text-muted-foreground">{g.group.name}</p>
-                    <For each={g.chips}>
-                      {(c) => (
-                        <button
-                          type="button"
-                          role="menuitemcheckbox"
-                          aria-checked={props.active.has(c.id)}
-                          title={c.title}
-                          onClick={() => props.onToggle(c.id)}
-                          class={item}
-                        >
-                          <span
-                            class={cn(
-                              "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                              props.active.has(c.id) ? "border-primary bg-primary text-primary-foreground" : "border-input",
-                            )}
-                          >
-                            <Show when={props.active.has(c.id)}>
-                              <Check size={12} />
-                            </Show>
-                          </span>
-                          <span class="min-w-0 flex-1 truncate">{c.label}</span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-            )}
-          </For>
-          <div role="separator" class="my-1 h-px bg-border" />
-          <Show when={activeChips().length}>
-            <button type="button" role="menuitem" onClick={props.onClear} class={item}>
-              <X size={14} class="text-muted-foreground" /> Clear quick filters
-            </button>
-          </Show>
-          <Show when={can(org, "write-statements")}>
-            <Link to="/portal/$org/statements/filters" params={{ org: org.slug }} role="menuitem" class={item} onClick={() => close()}>
-              <Settings2 size={14} class="text-muted-foreground" /> Edit quick filters
-            </Link>
-          </Show>
-        </div>
-      </Show>
-    </div>
-  );
-}
-
 function TransactionsView(props: { acct: AccountState }) {
   const org = useOrg();
+  // Which date day() is in quick filters (shared with printing). Order, shading, Month and balances never change with it.
+  const [basis, setBasis] = dateBasis(org.slug);
+  // Quick filters: toggles in the "⋯" menu, applied by the server. Remembered per org in this browser.
+  const qf = useQuickFilters("statement");
   // Each result carries its account, so rows from the previous account never show under the new one.
+  // Rows come with their balances, so a changed starting balance fetches them again; so do toggled
+  // quick filters, and the date basis when one is on (it decides day()). The previous rows stay
+  // until the new ones arrive.
   const [rows, { mutate, refetch }] = createResource(
     () => {
       const a = props.acct.account();
-      return a ? { account: a.id } : undefined;
+      if (!a || !qf.ready()) return undefined;
+      const filters = qf.toggled();
+      return {
+        account: a.id,
+        opening: `${a.opening_balance_cents}@${a.opening_balance_date}`,
+        filters,
+        date_basis: filters.length ? basis() : ("transaction" as const),
+      };
     },
-    async ({ account }) => ({ account, rows: await fetchOrgTransactions(org.slug, account) }),
+    async ({ account, filters, date_basis }) => ({
+      account,
+      filtered: filters.length > 0,
+      rows: await queryTransactions(org.slug, { account, filters, date_basis }),
+    }),
   );
   const current = () => {
     const data = settled(rows);
@@ -508,8 +365,6 @@ function TransactionsView(props: { acct: AccountState }) {
     return data && a && data.account === a.id ? data : undefined;
   };
   const error = () => rows.error ?? props.acct.accounts.error;
-  // Which date quick filters go by (shared with printing). Order, shading, Month and balances never change with it.
-  const [basis, setBasis] = dateBasis(org.slug);
   // The account's opening balance, if it has one: the grid then offers a running Balance column.
   const opening = createMemo(
     () => {
@@ -521,46 +376,20 @@ function TransactionsView(props: { acct: AccountState }) {
     null,
     { equals: (a, b) => a?.cents === b?.cents && a?.date === b?.date },
   );
-  const balances = createMemo(() => {
-    const o = opening();
-    const data = current();
-    return o && data ? runningBalances(data.rows, o, "transaction") : new Map<number, number>();
-  });
   // Rebuilt only when the account (or its opening balance) changes, so editing a row keeps
   // filters, sorting and page.
   const gridKey = createMemo(() => {
     const o = opening();
     return current() ? `account:${current()!.account}:${o ? `${o.cents}@${o.date}` : "-"}` : undefined;
   });
-  const columns = createMemo(() => columnsFor(opening() ? balances : null));
+  const columns = createMemo(() => columnsFor(opening() !== null));
 
   const [types, { refetch: refetchTypes }] = createResource(() => org.slug, fetchTypes);
 
-  // Quick filters: chips above the grid. Toggled ones are remembered per org in this browser.
-  const [filterGroups] = createResource(() => org.slug, fetchFilterGroups);
-  const chipGroups = createMemo(() =>
-    (settled(filterGroups) ?? [])
-      .map((group) => ({ group, chips: groupChips(group, current()?.rows ?? [], basis()) }))
-      .filter((g) => g.chips.length > 0),
-  );
-  const activeKey = `quick-filters:${org.slug}`;
-  const [active, setActive] = createSignal<Set<string>>(readActive(activeKey));
-  const toggle = (id: string) => {
-    const next = new Set(active());
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setActive(next);
-    writeActive(activeKey, next);
-  };
-  const clearChips = () => {
-    setActive(new Set<string>());
-    writeActive(activeKey, new Set());
-  };
   // Oldest first (the server sends newest first): the grid's order when nothing is sorted, and
   // its tie-break when a sort leaves rows equal, so the Balance column reads top to bottom.
   // Order stays by transaction date, whatever the basis.
   const ledgerRows = createMemo(() => [...(current()?.rows ?? [])].sort(ledgerOrder("transaction")));
-  const shownRows = createMemo(() => applyChips(ledgerRows(), chipGroups(), active(), basis()));
 
   // Printing: exactly what the grid shows, with the quick filters and grid filters in words.
   let gridView: (() => GridView<OrgTransaction>) | undefined;
@@ -569,26 +398,9 @@ function TransactionsView(props: { acct: AccountState }) {
     const account = props.acct.account();
     const view = gridView?.();
     if (!account || !view) return;
-    const quick = chipGroups()
-      .map((g) => ({ name: g.group.name, on: g.chips.filter((c) => active().has(c.id)).map((c) => c.label) }))
-      .filter((g) => g.on.length > 0)
-      .map((g) => `${g.name}: ${g.on.join(" or ")}`);
-    // The period: the dates of the active date quick filters (their whole range, even where no
-    // row falls), otherwise the print dialog uses the rows' first and last dates.
-    const dated = chipGroups()
-      .flatMap((g) => g.chips)
-      .filter((c) => active().has(c.id) && (c.filter.date_from || c.filter.date_to))
-      .map((c) => c.filter);
-    const dates = view.rows.map((r) => dayOf(r, basis())).sort();
-    const bound = (values: (string | null)[], pick: (a: string, b: string) => string) =>
-      values.every((v) => v) ? (values as string[]).reduce(pick) : null;
-    const period = dated.length
-      ? {
-          from: bound(dated.map((f) => f.date_from), (a, b) => (a < b ? a : b)) ?? dates[0] ?? "",
-          to: bound(dated.map((f) => f.date_to), (a, b) => (a > b ? a : b)) ?? dates[dates.length - 1] ?? "",
-        }
-      : null;
-    setPrintJob({ account, rows: view.rows, selection: [...quick, ...view.filters], period: period?.from && period.to ? period : null });
+    const quick = toggledInWords(qf.chipGroups(), qf.active());
+    // The print dialog starts the period at the rows' first and last dates (on the date basis).
+    setPrintJob({ account, rows: view.rows, selection: [...quick, ...view.filters], period: null });
   };
   /** Updates one row in place (the grid keeps its filters, sorting and page). Month follows the effective date. */
   const patchRow = (id: number, patch: Partial<OrgTransaction>) =>
@@ -655,14 +467,14 @@ function TransactionsView(props: { acct: AccountState }) {
       {/* Keyed by account: a new account starts with fresh filters and paging. */}
       <Show when={gridKey()} keyed>
         {(_account) => (
-          <Show when={(current()?.rows.length ?? 0) > 0} fallback={<NoTransactions />}>
+          <Show when={(current()?.rows.length ?? 0) > 0 || current()?.filtered} fallback={<NoTransactions />}>
             <RowEditingContext.Provider value={editing}>
               <DataGrid
-                rows={shownRows()}
+                rows={ledgerRows()}
                 viewRef={(v) => (gridView = v)}
                 toolbarEnd={
                   <>
-                    <QuickFilterMenu groups={chipGroups()} active={active()} onToggle={toggle} onClear={clearChips} />
+                    <QuickFilterMenu grid="statement" groups={qf.chipGroups()} active={qf.active()} onToggle={qf.toggle} onClear={qf.clear} />
                     <button
                       type="button"
                       onClick={openPrint}
@@ -677,7 +489,7 @@ function TransactionsView(props: { acct: AccountState }) {
                 columns={columns()}
                 initialSorting={[{ id: "date", desc: false }]}
                 search={(t, q) =>
-                  [t.description, t.type ?? "", t.amount, formatAmount(t.amount).replace("−", "-"), t.month].some((v) => v.toLowerCase().includes(q))
+                  [t.description, t.type ?? "", formatCents(t.amount_cents), formatAmount(t.amount_cents).replace("−", "-"), t.month].some((v) => v.toLowerCase().includes(q))
                 }
                 searchPlaceholder="Search description, category, amount, month"
                 storageKey="statements-grid-columns"

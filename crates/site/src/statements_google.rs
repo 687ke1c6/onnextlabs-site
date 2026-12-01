@@ -25,6 +25,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use statements_core::{
     google::{self, Google, Spreadsheet, SpreadsheetDetails, Tab},
+    id::format_cents,
     oauth::{self, missing_scopes, pkce_challenge, random_token, AuthRequest, OAuthClient, SCOPES},
     statement::{Format, Statement, Transaction},
     upload::{self, Target},
@@ -543,7 +544,7 @@ async fn send_to_sheet(
                 occurrence: t.occurrence,
                 date: t.date.clone(),
                 description: t.description.clone(),
-                amount: t.amount.clone(),
+                amount: format_cents(t.amount_cents),
                 currency: t.currency.clone(),
                 category: t.category.clone(),
                 effective_date: t.effective_date.clone(),

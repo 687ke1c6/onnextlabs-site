@@ -250,8 +250,8 @@ function MatchesDialog(props: { rule: number | null; exclusion: Exclusion | unde
                           </Show>
                           {r.description}
                         </td>
-                        <td class={cn("whitespace-nowrap px-4 py-2 text-right font-mono tabular-nums", isNegative(r.amount) ? "" : "text-emerald-600 dark:text-emerald-400")}>
-                          {formatAmount(r.amount)} <span class="text-xs text-muted-foreground">{r.currency}</span>
+                        <td class={cn("whitespace-nowrap px-4 py-2 text-right font-mono tabular-nums", isNegative(r.amount_cents) ? "" : "text-emerald-600 dark:text-emerald-400")}>
+                          {formatAmount(r.amount_cents)} <span class="text-xs text-muted-foreground">{r.currency}</span>
                         </td>
                       </tr>
                     )}

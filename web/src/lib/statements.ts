@@ -6,7 +6,8 @@ import type { DeleteImpact } from "~/lib/deleteImpact";
 export type Transaction = {
   txn_id: number;
   date: string;
-  amount: string;
+  /** Money in positive, money out negative. */
+  amount_cents: number;
   description: string;
   currency: string;
   type: string | null;
@@ -78,7 +79,8 @@ export type AccountCheck = "match" | "mismatch" | "no_identifier" | "not_stated"
 export type ExcludedRow = {
   txn_id: number;
   date: string;
-  amount: string;
+  /** Money in positive, money out negative. */
+  amount_cents: number;
   description: string;
   currency: string;
   /** Saved before the exclusion existed: it stays until deleted (the exclusion's ▶ lists and deletes them). */
@@ -244,7 +246,8 @@ export type ExcludedMatch = {
   id: number;
   date: string;
   description: string;
-  amount: string;
+  /** Money in positive, money out negative. */
+  amount_cents: number;
   currency: string;
   /** Rows in its split (deleted with it), and documents attached (the links go; the documents stay). */
   split_rows: number;
@@ -271,7 +274,8 @@ export type TypeChange = {
   id: number;
   date: string;
   description: string;
-  amount: string;
+  /** Money in positive, money out negative. */
+  amount_cents: number;
   currency: string;
   from: string | null;
   to: string;
@@ -315,18 +319,10 @@ export function formatDate(iso: string | null): string {
 export const formatPeriod = (first: string | null, last: string | null) =>
   first && last ? (first === last ? formatDate(first) : `${formatDate(first)} – ${formatDate(last)}`) : "—";
 
-/**
- * An amount for display, the same way whatever the file wrote ("-27177.56" and "-27,177.56"
- * both show as "−27,177.56"). Amounts are stored exactly as in the file (row ids are
- * worked out from that text); one that can't be read shows as it is, with a proper minus sign.
- */
-export const formatAmount = (amount: string) => {
-  const cents = amountCents(amount);
-  if (cents !== null) return formatMoney(cents);
-  return amount.startsWith("-") ? `−${amount.slice(1)}` : amount;
-};
+/** An amount in cents for display: -2717756 -> "−27,177.56". */
+export const formatAmount = (cents: number) => formatMoney(cents);
 
-export const isNegative = (amount: string) => amount.trim().startsWith("-");
+export const isNegative = (cents: number) => cents < 0;
 
 /** A stored row in the org, with the most recent upload that contained it. */
 export type OrgTransaction = Transaction & {
@@ -348,14 +344,46 @@ export type OrgTransaction = Transaction & {
   updated_at: string;
   upload_id: number | null;
   upload_filename: string | null;
+  /**
+   * The bank account's balance after this row, in cents, when the account has a starting balance:
+   * worked out on the server over all its rows, by transaction date then the order stored.
+   */
+  balance_cents: number | null;
 };
+
+/**
+ * One account's rows the toggled quick filters let through (all with none), newest first, each with
+ * the account's balance after it. `date_basis` is which date `day()` is in the filters.
+ */
+export const queryTransactions = async (
+  org: string,
+  body: { account: number; filters: { name: string; expression: string }[][]; date_basis: DateBasis },
+) => json<OrgTransaction[]>(await send("POST", `${base(org)}/statement-transactions/query`, body), "Couldn't load transactions.");
+
+/** A month of the Summary grid. Cents; `outgoing_cents` is positive. Balances null without a starting balance. */
+export type SummaryMonth = {
+  /** YYYY-MM */
+  month: string;
+  incoming_cents: number;
+  outgoing_cents: number;
+  net_cents: number;
+  rows: number;
+  opening_cents: number | null;
+  closing_cents: number | null;
+};
+
+/** An account's months, newest first, those the Summary grid's toggled quick filters let through. */
+export const fetchSummary = async (
+  org: string,
+  body: { account: number; filters: { name: string; expression: string }[][]; date_basis: DateBasis },
+) => json<{ months: SummaryMonth[] }>(await send("POST", `${base(org)}/statement-summary`, body), "Couldn't load the summary.");
 
 /** Every stored row in one account, newest first. */
 export const fetchOrgTransactions = async (org: string, account: number) =>
   json<OrgTransaction[]>(await fetch(`${base(org)}/statement-transactions?account=${account}`), "Couldn't load transactions.");
 
-/** The amount as a number (the stored string is kept exactly as in the file). NaN if unreadable. */
-export const amountValue = (amount: string) => Number(amount.replace(/,/g, "").trim());
+/** An amount in cents as rands (for sorting and arithmetic shown to people). */
+export const amountValue = (cents: number) => cents / 100;
 
 // ---- types ----
 
@@ -395,7 +423,8 @@ export type SplitRow = {
   date: string;
   effective_date: string | null;
   description: string;
-  amount: string;
+  /** Money in positive, money out negative. */
+  amount_cents: number;
   currency: string;
   type: string | null;
 };
@@ -471,7 +500,61 @@ export const detachDocument = async (org: string, id: number, documentId: number
 
 // ---- statement PDFs ----
 
-export type HeaderField = { label: string; value: string };
+/** How a piece of text looks (statements-pdf TextStyle). */
+export type TextStyle = {
+  /** A family from `TemplateList.fonts`, or "" for the template's font. */
+  font: string;
+  /** In points, in half points (5 to 48). */
+  size: number;
+  /** #rrggbb */
+  color: string;
+  bold: boolean;
+  italic: boolean;
+};
+
+/** A box around a block: border (none, or a colour and thickness), fill, padding. */
+export type BoxStyle = {
+  border_color: string | null;
+  /** 0.25 to 4, in quarter points. */
+  border_pt: number;
+  fill: string | null;
+  /** 0 to 40. */
+  padding_pt: number;
+};
+
+/** How a block of label / value rows looks: its caption, its box, and the gap between labels and values. */
+export type BlockStyle = {
+  /** May use variables; "" for none. */
+  caption: string;
+  caption_style: TextStyle;
+  box: BoxStyle;
+  /** 0 to 200. */
+  gap_pt: number;
+};
+
+/** How the title, subtitle and footer look, and the table's text sizes. */
+export type TextStyles = {
+  title: TextStyle;
+  subtitle: TextStyle;
+  footer: TextStyle;
+  table_heading_size: number;
+  table_rows_size: number;
+};
+
+/** Muted text: labels, the subtitle, the footer. */
+export const MUTED = "#5f5f5f";
+export const plainStyle = (size = 9.5): TextStyle => ({ font: "", size, color: "#000000", bold: false, italic: false });
+export const labelStyle = (): TextStyle => ({ ...plainStyle(), color: MUTED });
+
+/** A row of a field block: a label and its value (may use variables), each in its own style. */
+export type BlockField = { label: string; value: string; label_style: TextStyle; value_style: TextStyle };
+
+/** A block of label / value rows near the top of a statement; blocks stack one under the other. */
+export type FieldBlock = BlockStyle & {
+  /** The values are figures: lined up on the right, in even-width digits. */
+  figures: boolean;
+  fields: BlockField[];
+};
 
 export type ColumnKey = "date" | "effective_date" | "description" | "type" | "amount" | "debit" | "credit" | "balance";
 
@@ -481,16 +564,8 @@ export type Column = { key: ColumnKey; label: string };
 /** A column a table can have: its usual heading and what it shows. */
 export type ColumnChoice = { key: ColumnKey; label: string; hint: string };
 
-export type SummaryKey = "count" | "money_in" | "money_out" | "net" | "opening_balance" | "closing_balance";
-
-/** A figure in a template's summary, with its label (may use variables). */
-export type SummaryItem = { key: SummaryKey; label: string };
-
-/** Which totals a template prints, and what they're called (labels may use variables). */
+/** The transaction table's totals, and what they're called (labels may use variables). */
 export type TotalsOptions = {
-  /** The summary near the top, in order; empty for none. Balances drop out when the account has none. */
-  summary: SummaryItem[];
-  summary_title: string;
   /** A totals row at the end of the table. */
   table_row: boolean;
   table_row_label: string;
@@ -507,12 +582,11 @@ export type DateBasis = "transaction" | "effective";
 /** How statements print: one of the org's templates (any account can print with any of them). */
 export type TemplateSettings = {
   name: string;
-  /** A built-in layout: `standard` or `bank`. */
-  layout: string;
-  /** Title, subtitle, footer and header fields can use `{name}` variables. */
+  /** Title, subtitle, footer and field blocks can use `{name}` variables. */
   title: string;
   subtitle: string;
-  header_fields: HeaderField[];
+  /** Blocks of label / value rows near the top, one under the other. */
+  blocks: FieldBlock[];
   footer: string;
   /** A Documents image. */
   logo_document_id: number | null;
@@ -523,15 +597,27 @@ export type TemplateSettings = {
   /** Space kept clear at the top and bottom of each page, in mm (5 to 150). */
   margin_top_mm: number;
   margin_bottom_mm: number;
-  paper: "a4" | "us-letter";
+  margin_left_mm: number;
+  margin_right_mm: number;
   /** The transaction table's columns, in order, with their headings. */
   columns: Column[];
   totals: TotalsOptions;
-  /** The totals by type table (standard layout). */
+  /** The totals by category table. */
   show_summary: boolean;
   group_by_type: boolean;
-  /** `short` 4 Oct 2026, `padded` 04 Oct 2026. */
-  date_style: "short" | "padded";
+  /** How dates print, e.g. `DD MMM YYYY` (see `formatDatePattern`). */
+  date_format: string;
+  /** A font family from the list (`TemplateList.fonts`). */
+  font: string;
+  /** Where the logo goes: left, centred above the title, right, or across the page (`TemplateList.logo_positions`). */
+  logo_position: "left" | "center" | "right" | "stretch";
+  /** Across the page: keep its proportions (height follows width), or fill the width at the usual height. */
+  logo_keep_aspect: boolean;
+  /** The transaction table's heading row fill (#rrggbb); null: none. */
+  table_heading_color: string | null;
+  /** Every other row's fill; null: none. */
+  table_shading_color: string | null;
+  text_styles: TextStyles;
   /** Before balances and totals, e.g. `R`. */
   currency_symbol: string;
 };
@@ -548,22 +634,44 @@ export type Choice = { name: string; label: string };
 export type TemplateList = {
   templates: Template[];
   variables: Choice[];
-  layouts: Choice[];
   columns: ColumnChoice[];
-  summary_figures: { key: SummaryKey; label: string; hint: string }[];
+  /** The parts of a date format, with what each prints. */
+  date_tokens: Choice[];
+  /** The fonts a template can use: `name` the family, `label` what it's like. */
+  fonts: Choice[];
+  /** Where a logo can go. */
+  logo_positions: Choice[];
 };
 
 const templates = (org: string) => `${base(org)}/statement-templates`;
 
-/** The org's templates (it always has at least one), and the variables and layouts they can use. */
+/** The org's templates (it always has at least one), and the variables, columns, fonts… they can use. */
 export const fetchTemplates = async (org: string) => json<TemplateList>(await fetch(templates(org)), "Couldn't load the templates.");
 
 export const fetchTemplate = async (org: string, id: number) =>
   json<TemplateView>(await fetch(`${templates(org)}/${id}`), "Couldn't load the template.");
 
-/** A new template from a layout's defaults, or a copy of another. */
-export const createTemplate = async (org: string, body: { name: string; layout?: string; copy_of?: number }) =>
+/** A new template, or a copy of another. */
+export const createTemplate = async (org: string, body: { name: string; copy_of?: number }) =>
   json<TemplateView>(await send("POST", templates(org), body), "Couldn't create the template.");
+
+/** Where a template downloads as a file (`<name>.template.json`, its logo and letterhead in it). */
+export const templateExportUrl = (org: string, id: number) => `${templates(org)}/${id}/export`;
+
+/**
+ * A template from an exported file's text; it gets a numbered name if the org has one by its name.
+ * Its logo and letterhead go into Documents / Branding (or use the org's copy of the same file);
+ * `skipped` names any that couldn't, and why.
+ */
+export const importTemplate = async (org: string, fileText: string) => {
+  let file: unknown;
+  try {
+    file = JSON.parse(fileText);
+  } catch {
+    throw new Error("That file isn't a template export (it isn't JSON).");
+  }
+  return json<TemplateView & { skipped: string[] }>(await send("POST", `${templates(org)}/import`, file), "Couldn't import the template.");
+};
 
 export const saveTemplate = async (org: string, id: number, settings: TemplateSettings) =>
   json<TemplateView>(await send("PUT", `${templates(org)}/${id}`, settings), "Couldn't save the template.");
@@ -593,6 +701,73 @@ export const fetchPrintSummary = async (
   account: number,
   body: { rows: number[]; period: Period | null; date_basis: DateBasis },
 ) => json<PrintSummary>(await send("POST", `${pdf(org, account)}/pdf/summary`, body), "Couldn't work out the balances.");
+
+const DATE_TOKENS = ["YYYY", "YY", "MMMM", "MMM", "MM", "M", "dddd", "ddd", "DD", "D"];
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/**
+ * `iso` (YYYY-MM-DD) in a template's date format, for the editor's example: the same rules as the
+ * server's (statements-pdf `format_date`), which is what prints. Text in [brackets] prints as it is.
+ * Null for a pattern with an unclosed bracket.
+ */
+export function formatDatePattern(iso: string, pattern: string): string | null {
+  const [y, m, d] = iso.split("-").map(Number);
+  const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  let out = "";
+  let rest = pattern;
+  while (rest) {
+    if (rest.startsWith("[")) {
+      const end = rest.indexOf("]");
+      if (end < 0) return null;
+      out += rest.slice(1, end);
+      rest = rest.slice(end + 1);
+      continue;
+    }
+    const token = DATE_TOKENS.find((t) => rest.startsWith(t));
+    if (!token) {
+      const c = String.fromCodePoint(rest.codePointAt(0)!);
+      out += c;
+      rest = rest.slice(c.length);
+      continue;
+    }
+    const pad = (n: number) => String(n).padStart(2, "0");
+    out += {
+      YYYY: String(y).padStart(4, "0"),
+      YY: pad(y % 100),
+      MMMM: MONTH_NAMES[m - 1],
+      MMM: MONTH_NAMES[m - 1].slice(0, 3),
+      MM: pad(m),
+      M: String(m),
+      dddd: WEEKDAY_NAMES[weekday],
+      ddd: WEEKDAY_NAMES[weekday].slice(0, 3),
+      DD: pad(d),
+      D: String(d),
+    }[token];
+    rest = rest.slice(token.length);
+  }
+  return out;
+}
+
+/** `#rrggbb` (lower case) from `#rgb` / `#rrggbb`, or null: as the server checks colours. */
+export function normalizeColor(color: string): string | null {
+  const hex = color.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]+$/i.test(hex)) return null;
+  if (hex.length === 3) return `#${[...hex].map((c) => c + c).join("")}`.toLowerCase();
+  if (hex.length === 6) return `#${hex}`.toLowerCase();
+  return null;
+}
+
+/** White or black, whichever reads better on `fill` (as the PDF picks heading text: statements-pdf `contrast_text`). */
+export function contrastText(fill: string): string {
+  const hex = normalizeColor(fill) ?? "#ffffff";
+  const channel = (i: number) => {
+    const c = parseInt(hex.slice(1 + 2 * i, 3 + 2 * i), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const l = 0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2);
+  return l > 0.179 ? "#000000" : "#ffffff";
+}
 
 /** `-123456` -> `−1,234.56` (for showing; [formatCents] is for editing) */
 export const formatMoney = (cents: number) => {
@@ -690,29 +865,4 @@ export function dateBasis(org: string): [Accessor<DateBasis>, (b: DateBasis) => 
       }
     },
   ];
-}
-
-/**
- * Each row's balance after it, in cents, from the account's opening balance (`cents` at the start
- * of `date`) and *all* its rows: in day order on `basis`, then the order rows were stored (as a
- * printed statement's running balance). Rows before the opening date work backwards from it. Missing for
- * every row when an amount isn't a number, since no balance after it would be right.
- */
-export function runningBalances(
-  rows: OrgTransaction[],
-  opening: { cents: number; date: string },
-  basis: DateBasis,
-): Map<number, number> {
-  const ordered = [...rows].sort(ledgerOrder(basis));
-  const cents = ordered.map((r) => Math.round(amountValue(r.amount) * 100));
-  if (cents.some((c) => !Number.isFinite(c))) return new Map();
-  // The balance after a row = opening + every row up to it − every row before the opening date.
-  const before = ordered.reduce((sum, r, i) => (dayOf(r, basis) < opening.date ? sum + cents[i] : sum), 0);
-  const balances = new Map<number, number>();
-  let sum = 0;
-  ordered.forEach((r, i) => {
-    sum += cents[i];
-    balances.set(r.id, opening.cents + sum - before);
-  });
-  return balances;
 }

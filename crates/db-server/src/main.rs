@@ -128,9 +128,15 @@ async fn migrate(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
         migrator.iter().count()
     );
     let before = applied(pool).await;
-    tracing::info!("database at migration {}", before.last().copied().unwrap_or(0));
+    tracing::info!(
+        "database at migration {}",
+        before.last().copied().unwrap_or(0)
+    );
 
-    migrator.run(pool).await.map_err(|e| format!("migrations: {e}"))?;
+    migrator
+        .run(pool)
+        .await
+        .map_err(|e| format!("migrations: {e}"))?;
 
     let after = applied(pool).await;
     let new: Vec<_> = after.iter().filter(|v| !before.contains(v)).collect();

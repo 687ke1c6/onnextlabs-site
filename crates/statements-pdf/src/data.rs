@@ -18,10 +18,11 @@ pub struct StatementData {
     pub title: String,
     pub subtitle: String,
     pub footer: String,
-    /// The header block: label/value rows, filled in. Rows whose value came out empty are left
-    /// out (e.g. `Account number` for an account without one).
-    pub fields: Vec<Field>,
-    /// Who made it, from what. Every layout prints it, and a template can't change it.
+    /// The template's blocks of label / value rows, filled in. Rows whose value came out empty
+    /// are left out (e.g. `Account number` for an account without one, a balance for one without
+    /// a starting balance), and blocks left with no rows.
+    pub blocks: Vec<FieldBlock>,
+    /// Who made it, from what. Every statement prints it, and a template can't change it.
     pub provenance: String,
     pub organisation: String,
     pub account: AccountInfo,
@@ -37,8 +38,6 @@ pub struct StatementData {
     pub letterhead: Option<Letterhead>,
     /// Of the printed rows (amounts without the currency symbol).
     pub totals: Totals,
-    /// The template's summary figures that apply, filled in (balances with the currency symbol).
-    pub summary: Vec<SummaryFigure>,
     /// The account's balance at the start and end of the period, with the currency symbol, if
     /// the account has a starting balance.
     pub balances: Option<Balances>,
@@ -47,12 +46,33 @@ pub struct StatementData {
     pub groups: Vec<Group>,
     /// Some rows were added by hand rather than coming from a bank statement (they're marked).
     pub has_hand_added: bool,
+    /// The heading row's text colour on its fill: white or black, whichever reads better (`None`
+    /// without a fill).
+    pub heading_text: Option<String>,
 }
 
+/// A header field: a label and its value (which may use `{name}` variables), each in its own
+/// style.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Field {
     pub label: String,
     pub value: String,
+    #[serde(default = "TextStyle::label")]
+    pub label_style: TextStyle,
+    #[serde(default)]
+    pub value_style: TextStyle,
+}
+
+impl Field {
+    /// A field with the usual look: a muted label, a plain value.
+    pub fn new(label: &str, value: &str) -> Field {
+        Field {
+            label: label.into(),
+            value: value.into(),
+            label_style: TextStyle::label(),
+            value_style: TextStyle::default(),
+        }
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -82,15 +102,495 @@ pub struct Balances {
     pub closing_negative: bool,
 }
 
-/// How dates print.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum DateStyle {
-    /// `4 Oct 2026`
-    #[default]
-    Short,
-    /// `04 Oct 2026`
-    Padded,
+/// The fonts a template can use: (family, what it's like). The first is the default.
+pub const FONTS: [(&str, &str); 5] = [
+    ("Libertinus Serif", "A book serif (the default)"),
+    (
+        "Liberation Sans",
+        "Sans serif, the shapes and widths of Arial / Helvetica",
+    ),
+    (
+        "Liberation Serif",
+        "Serif, the shapes and widths of Times New Roman",
+    ),
+    ("New Computer Modern", "The LaTeX look"),
+    ("DejaVu Sans Mono", "Monospaced, like a typewriter"),
+];
+
+/// Where a template's logo goes: (name, label). `right` is the default.
+pub const LOGO_POSITIONS: [(&str, &str); 4] = [
+    ("left", "Left (the title goes right)"),
+    ("center", "Centred, above the title"),
+    ("right", "Right (the title on the left)"),
+    ("stretch", "Left to right, across the page, above the title"),
+];
+
+/// The logo's position unless a template says otherwise.
+pub const DEFAULT_LOGO_POSITION: &str = "right";
+
+/// A colour as `#rrggbb` (lower case), from `#rgb` or `#rrggbb` (any case, the `#` optional);
+/// `None` if it isn't one.
+pub fn normalize_color(color: &str) -> Option<String> {
+    let hex = color.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let full = match hex.len() {
+        3 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
+        6 => hex.to_string(),
+        _ => return None,
+    };
+    Some(format!("#{}", full.to_ascii_lowercase()))
+}
+
+/// White or black text, whichever reads better on `fill` (`#rrggbb`): by the fill's relative
+/// luminance (WCAG), against the crossover where both contrast equally.
+pub fn contrast_text(fill: &str) -> Option<&'static str> {
+    let hex = normalize_color(fill)?;
+    let channel = |i: usize| {
+        let c = u8::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).ok()? as f64 / 255.0;
+        Some(if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        })
+    };
+    let l = 0.2126 * channel(0)? + 0.7152 * channel(1)? + 0.0722 * channel(2)?;
+    // (1.05) / (l + 0.05) = (l + 0.05) / 0.05  =>  l ≈ 0.179
+    Some(if l > 0.179 { "#000000" } else { "#ffffff" })
+}
+
+/// Muted text (labels, the subtitle, the footer): a dark grey.
+pub const MUTED: &str = "#5f5f5f";
+
+/// How a piece of text looks. Without a font (`""`) it's in the template's font.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct TextStyle {
+    /// One of [`FONTS`]' families, or `""` for the template's font.
+    pub font: String,
+    /// In points, in half points (see [`TEXT_SIZES_PT`]).
+    pub size: f64,
+    /// `#rrggbb`.
+    pub color: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Text sizes a template can give, in points (in half points: 9.5 is fine).
+pub const TEXT_SIZES_PT: std::ops::RangeInclusive<f64> = 5.0..=48.0;
+
+impl Default for TextStyle {
+    /// Plain black text at the usual size.
+    fn default() -> Self {
+        TextStyle::plain(9.5)
+    }
+}
+
+impl TextStyle {
+    pub fn plain(size: f64) -> Self {
+        TextStyle {
+            font: String::new(),
+            size,
+            color: "#000000".into(),
+            bold: false,
+            italic: false,
+        }
+    }
+
+    pub fn muted(size: f64) -> Self {
+        TextStyle {
+            color: MUTED.into(),
+            ..TextStyle::plain(size)
+        }
+    }
+
+    pub fn bold(size: f64) -> Self {
+        TextStyle {
+            bold: true,
+            ..TextStyle::plain(size)
+        }
+    }
+
+    /// A label's usual look: muted, at the usual size.
+    pub fn label() -> Self {
+        TextStyle::muted(9.5)
+    }
+
+    /// Checks it, and tidies its colour to `#rrggbb`; `Err` says what's wrong.
+    pub fn check(&mut self) -> Result<(), String> {
+        if !self.font.is_empty() && !FONTS.iter().any(|(f, _)| *f == self.font) {
+            return Err("pick one of the fonts".into());
+        }
+        if !TEXT_SIZES_PT.contains(&self.size) || (self.size * 2.0).fract() != 0.0 {
+            return Err(format!(
+                "a text size is {} to {} pt, in half points",
+                TEXT_SIZES_PT.start(),
+                TEXT_SIZES_PT.end()
+            ));
+        }
+        self.color =
+            normalize_color(&self.color).ok_or("a text colour is a colour like #5f5f5f")?;
+        Ok(())
+    }
+}
+
+/// A box around a block: an optional border (its colour and thickness), an optional fill, and
+/// padding inside.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct BoxStyle {
+    /// `#rrggbb`; `None`: no border.
+    pub border_color: Option<String>,
+    /// The border's thickness, in points (see [`BORDER_PT`]).
+    pub border_pt: f64,
+    /// `#rrggbb`; `None`: no fill.
+    pub fill: Option<String>,
+    /// Space inside, in points (at most [`MAX_PADDING_PT`]).
+    pub padding_pt: u32,
+}
+
+/// Border thicknesses, in points, in quarter points.
+pub const BORDER_PT: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+/// Most padding inside a box, in points.
+pub const MAX_PADDING_PT: u32 = 40;
+/// Most space between a block's labels and values, in points.
+pub const MAX_GAP_PT: u32 = 200;
+
+impl Default for BoxStyle {
+    /// No box: no border, no fill, no padding.
+    fn default() -> Self {
+        BoxStyle {
+            border_color: None,
+            border_pt: 0.5,
+            fill: None,
+            padding_pt: 0,
+        }
+    }
+}
+
+impl BoxStyle {
+    /// Checks it, and tidies its colours to `#rrggbb` (a blank one is none).
+    pub fn check(&mut self) -> Result<(), String> {
+        for color in [&mut self.border_color, &mut self.fill] {
+            *color = match color.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(c) => Some(normalize_color(c).ok_or("a colour is like #afafaf (or none)")?),
+            };
+        }
+        if !BORDER_PT.contains(&self.border_pt) || (self.border_pt * 4.0).fract() != 0.0 {
+            return Err(format!(
+                "a border is {} to {} pt thick, in quarter points",
+                BORDER_PT.start(),
+                BORDER_PT.end()
+            ));
+        }
+        if self.padding_pt > MAX_PADDING_PT {
+            return Err(format!("padding is 0 to {MAX_PADDING_PT} pt"));
+        }
+        Ok(())
+    }
+}
+
+/// A block of label / value rows near the top (e.g. the account's details, or a summary of the
+/// balances): a caption, its box, the gap between labels and values, and the rows. Blocks stack,
+/// one under the other.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct FieldBlock {
+    /// May use `{name}` variables ([`build`] fills them in); empty: none.
+    pub caption: String,
+    pub caption_style: TextStyle,
+    #[serde(rename = "box")]
+    pub frame: BoxStyle,
+    /// In points (at most [`MAX_GAP_PT`]).
+    pub gap_pt: u32,
+    /// The values are figures: lined up on the right of their column, in even-width digits.
+    pub figures: bool,
+    pub fields: Vec<Field>,
+}
+
+impl Default for FieldBlock {
+    /// No caption, no box, no rows.
+    fn default() -> Self {
+        FieldBlock {
+            caption: String::new(),
+            caption_style: TextStyle::bold(9.5),
+            frame: BoxStyle::default(),
+            gap_pt: 14,
+            figures: false,
+            fields: Vec::new(),
+        }
+    }
+}
+
+impl FieldBlock {
+    /// Checks its look (not its text); `Err` says what's wrong.
+    pub fn check(&mut self) -> Result<(), String> {
+        self.caption_style.check()?;
+        self.frame.check()?;
+        if self.gap_pt > MAX_GAP_PT {
+            return Err(format!(
+                "the gap between labels and values is 0 to {MAX_GAP_PT} pt"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The blocks a new template starts with: the account's details in a thin grey box, values in
+/// bold; then a summary of the balances and totals in a shaded panel, the closing balance in bold.
+pub fn starter_blocks() -> Vec<FieldBlock> {
+    let field = |label: &str, value: &str, bold: bool| {
+        let mut f = Field::new(label, value);
+        f.value_style.bold = bold;
+        f
+    };
+    vec![
+        FieldBlock {
+            frame: BoxStyle {
+                border_color: Some("#afafaf".into()),
+                border_pt: 0.5,
+                fill: None,
+                padding_pt: 9,
+            },
+            gap_pt: 12,
+            fields: vec![
+                field("Account holder", "{account.holder}", true),
+                field("Account number", "{account.number}", true),
+                field("Product name", "{account.product}", true),
+                field(
+                    "Transaction date range",
+                    "{period.from} - {period.to}",
+                    true,
+                ),
+                field("Opening balance", "{balance.opening}", true),
+                field("Available balance", "{balance.closing}", true),
+            ],
+            ..FieldBlock::default()
+        },
+        FieldBlock {
+            caption: "Summary".into(),
+            frame: BoxStyle {
+                fill: Some("#f5f5f5".into()),
+                padding_pt: 9,
+                ..BoxStyle::default()
+            },
+            gap_pt: 12,
+            figures: true,
+            fields: vec![
+                field("Opening balance", "{balance.opening}", false),
+                field("Money in", "{total.in}", false),
+                field("Money out", "{total.out}", false),
+                field("Closing balance", "{balance.closing}", true),
+                field("Transactions", "{count}", false),
+            ],
+            ..FieldBlock::default()
+        },
+    ]
+}
+
+/// How the title, subtitle and footer look, and the transaction table's text sizes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct TextStyles {
+    pub title: TextStyle,
+    pub subtitle: TextStyle,
+    /// The footer text (the provenance line and page number take its font, size and colour).
+    pub footer: TextStyle,
+    /// The transaction table's heading row, in points.
+    pub table_heading_size: f64,
+    /// Its rows (and its group and total rows), in points.
+    pub table_rows_size: f64,
+}
+
+impl Default for TextStyles {
+    fn default() -> Self {
+        TextStyles {
+            title: TextStyle::bold(18.0),
+            subtitle: TextStyle::muted(11.0),
+            footer: TextStyle::muted(8.0),
+            table_heading_size: 9.5,
+            table_rows_size: 9.5,
+        }
+    }
+}
+
+impl TextStyles {
+    /// Checks them; `Err` says what's wrong, and where.
+    pub fn check(&mut self) -> Result<(), String> {
+        for (style, what) in [
+            (&mut self.title, "title"),
+            (&mut self.subtitle, "subtitle"),
+            (&mut self.footer, "footer"),
+        ] {
+            style.check().map_err(|e| format!("the {what}: {e}"))?;
+        }
+        for (size, what) in [
+            (self.table_heading_size, "column headings"),
+            (self.table_rows_size, "table rows"),
+        ] {
+            TextStyle {
+                size,
+                ..TextStyle::default()
+            }
+            .check()
+            .map_err(|e| format!("the {what}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The text styles a new template starts with.
+pub fn starter_text_styles() -> TextStyles {
+    TextStyles {
+        title: TextStyle::bold(17.0),
+        subtitle: TextStyle::muted(10.5),
+        footer: TextStyle::muted(7.5),
+        ..TextStyles::default()
+    }
+}
+
+/// The font unless a template says otherwise.
+pub const DEFAULT_FONT: &str = FONTS[0].0;
+
+/// How dates print unless a template says otherwise: `4 Oct 2026`. See [`format_date`].
+pub const DEFAULT_DATE_FORMAT: &str = "D MMM YYYY";
+
+/// The parts of a date pattern ([`format_date`]), longest first, with what each prints (for the
+/// template editor).
+pub const DATE_TOKENS: [(&str, &str); 10] = [
+    ("YYYY", "2026"),
+    ("YY", "26"),
+    ("MMMM", "October"),
+    ("MMM", "Oct"),
+    ("MM", "10"),
+    ("M", "10 (no leading zero)"),
+    ("dddd", "Sunday"),
+    ("ddd", "Sun"),
+    ("DD", "04"),
+    ("D", "4"),
+];
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// Longest date pattern accepted, in characters.
+pub const MAX_DATE_FORMAT_CHARS: usize = 40;
+
+/// A pattern's pieces: tokens, and literal text (anything else, or text in `[brackets]`).
+enum Piece<'a> {
+    Token(&'a str),
+    Text(&'a str),
+}
+
+fn pieces(pattern: &str) -> Result<Vec<Piece<'_>>, String> {
+    let mut out = Vec::new();
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if let Some(inner) = rest.strip_prefix('[') {
+            let end = inner
+                .find(']')
+                .ok_or("a [ has no closing ] (text in brackets prints as it is)")?;
+            out.push(Piece::Text(&inner[..end]));
+            rest = &inner[end + 1..];
+        } else if let Some((token, _)) = DATE_TOKENS.iter().find(|(t, _)| rest.starts_with(t)) {
+            out.push(Piece::Token(token));
+            rest = &rest[token.len()..];
+        } else {
+            let len = rest.chars().next().map_or(1, char::len_utf8);
+            out.push(Piece::Text(&rest[..len]));
+            rest = &rest[len..];
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `pattern` can be used: not too long, on one line, brackets closed, and at least one
+/// part of a date in it.
+pub fn check_date_format(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("give a date format, e.g. DD MMM YYYY".into());
+    }
+    if pattern.chars().count() > MAX_DATE_FORMAT_CHARS || pattern.chars().any(char::is_control) {
+        return Err(format!(
+            "a date format can be at most {MAX_DATE_FORMAT_CHARS} characters, on one line"
+        ));
+    }
+    if !pieces(pattern)?
+        .iter()
+        .any(|p| matches!(p, Piece::Token(_)))
+    {
+        return Err("a date format needs a day, month or year in it (e.g. DD, MMM, YYYY)".into());
+    }
+    Ok(())
+}
+
+/// `2026-10-04` in `pattern`: `YYYY` `YY` year, `MMMM` `MMM` `MM` `M` month, `DD` `D` day,
+/// `dddd` `ddd` weekday; anything else (or text in `[brackets]`) prints as it is. A date that isn't
+/// `YYYY-MM-DD`, or a pattern that can't be used, gives the date back as it is.
+pub fn format_date(iso: &str, pattern: &str) -> String {
+    let parts: Vec<&str> = iso.split('-').collect();
+    let [y, m, d] = parts.as_slice() else {
+        return iso.to_string();
+    };
+    let (Ok(year), Ok(month @ 1..=12), Ok(day @ 1..=31)) =
+        (y.parse::<i64>(), m.parse::<usize>(), d.parse::<u32>())
+    else {
+        return iso.to_string();
+    };
+    if y.len() != 4 {
+        return iso.to_string();
+    }
+    let Ok(pieces) = pieces(pattern) else {
+        return iso.to_string();
+    };
+    let weekday = || {
+        // Sakamoto's method: 0 = Sunday.
+        const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+        let y = if month < 3 { year - 1 } else { year };
+        (y + y / 4 - y / 100 + y / 400 + T[month - 1] + day as i64).rem_euclid(7) as usize
+    };
+    let mut out = String::new();
+    for p in pieces {
+        match p {
+            Piece::Text(t) => out.push_str(t),
+            Piece::Token(t) => out.push_str(&match t {
+                "YYYY" => format!("{year:04}"),
+                "YY" => format!("{:02}", year.rem_euclid(100)),
+                "MMMM" => MONTH_NAMES[month - 1].to_string(),
+                "MMM" => MONTH_NAMES[month - 1][..3].to_string(),
+                "MM" => format!("{month:02}"),
+                "M" => month.to_string(),
+                "dddd" => WEEKDAY_NAMES[weekday()].to_string(),
+                "ddd" => WEEKDAY_NAMES[weekday()][..3].to_string(),
+                "DD" => format!("{day:02}"),
+                _ => day.to_string(),
+            }),
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -103,27 +603,37 @@ pub struct Options {
     /// Set by [`build`]: the `balance` column prints (the account has balances, the rows are the
     /// whole period, in date order, and aren't grouped).
     pub running_balance: bool,
-    /// Typst paper name: `a4` or `us-letter`.
-    pub paper: String,
     /// Space kept clear at the top and bottom of every page (e.g. for a letterhead), in mm.
     pub margin_top_mm: u32,
     pub margin_bottom_mm: u32,
-    pub date_style: DateStyle,
-    /// Printed before balances and totals in variables and the summary, e.g. `R`. May be empty.
+    /// Space kept clear at the left and right of every page, in mm.
+    pub margin_left_mm: u32,
+    pub margin_right_mm: u32,
+    /// How dates print ([`format_date`]), e.g. `DD MMM YYYY`.
+    pub date_format: String,
+    /// One of [`FONTS`]' families.
+    pub font: String,
+    /// Where the logo goes: one of [`LOGO_POSITIONS`].
+    pub logo_position: String,
+    /// The transaction table's heading row fill, `#rrggbb`; `None`: no fill.
+    pub table_heading_color: Option<String>,
+    /// How the title, subtitle and footer look, and the table's text sizes.
+    pub text_styles: TextStyles,
+    /// Every other row's fill, `#rrggbb`; `None`: no shading.
+    pub table_shading_color: Option<String>,
+    /// Across the page (`stretch`): keep its proportions (its height follows the width), or fill
+    /// the width at the usual logo height.
+    pub logo_keep_aspect: bool,
+    /// Printed before balances and totals in variables, e.g. `R`. May be empty.
     pub currency_symbol: String,
     /// Which totals print, and their labels ([`build`] fills in the labels' variables).
     pub totals: TotalsOptions,
 }
 
-/// Which totals a statement has, and what they're called. Labels may use `{name}` variables.
+/// The transaction table's totals, and what they're called. Labels may use `{name}` variables.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct TotalsOptions {
-    /// The summary near the top (boxes in the standard layout, a panel in the bank one), in
-    /// order. Empty: no summary. Balances are left out when the account has none.
-    pub summary: Vec<SummaryItem>,
-    /// A heading over the summary (may be empty).
-    pub summary_title: String,
     /// A totals row at the end of the transaction table.
     pub table_row: bool,
     pub table_row_label: String,
@@ -136,124 +646,14 @@ pub struct TotalsOptions {
 
 impl Default for TotalsOptions {
     fn default() -> Self {
-        default_totals("standard")
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct SummaryItem {
-    pub key: SummaryKey,
-    pub label: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum SummaryKey {
-    Count,
-    MoneyIn,
-    MoneyOut,
-    Net,
-    OpeningBalance,
-    ClosingBalance,
-}
-
-/// Every summary figure, with its usual label and what it shows (for the template editor).
-pub const SUMMARY_KEYS: [(SummaryKey, &str, &str); 6] = [
-    (
-        SummaryKey::Count,
-        "Transactions",
-        "How many rows are printed",
-    ),
-    (
-        SummaryKey::MoneyIn,
-        "Money in",
-        "Money in, of the printed rows",
-    ),
-    (
-        SummaryKey::MoneyOut,
-        "Money out",
-        "Money out, of the printed rows (without its minus sign)",
-    ),
-    (
-        SummaryKey::Net,
-        "Net",
-        "Money in less money out, of the printed rows",
-    ),
-    (
-        SummaryKey::OpeningBalance,
-        "Opening balance",
-        "The balance at the start of the period (when the bank account has a starting balance)",
-    ),
-    (
-        SummaryKey::ClosingBalance,
-        "Closing balance",
-        "The balance at the end of the period (when the bank account has a starting balance)",
-    ),
-];
-
-impl SummaryKey {
-    pub fn name(self) -> &'static str {
-        match self {
-            SummaryKey::Count => "count",
-            SummaryKey::MoneyIn => "money_in",
-            SummaryKey::MoneyOut => "money_out",
-            SummaryKey::Net => "net",
-            SummaryKey::OpeningBalance => "opening_balance",
-            SummaryKey::ClosingBalance => "closing_balance",
+        TotalsOptions {
+            table_row: true,
+            table_row_label: "Totals".into(),
+            subtotals: true,
+            subtotal_label: "Subtotal".into(),
+            opening_row_label: "Balance brought forward".into(),
         }
     }
-
-    /// Its usual label.
-    pub fn label(self) -> &'static str {
-        SUMMARY_KEYS
-            .iter()
-            .find(|(k, _, _)| *k == self)
-            .map_or("", |(_, l, _)| l)
-    }
-}
-
-/// The totals a new template starts with, for each layout.
-pub fn default_totals(layout: &str) -> TotalsOptions {
-    use SummaryKey::*;
-    let item = |key: SummaryKey, label: &str| SummaryItem {
-        key,
-        label: label.into(),
-    };
-    let bank = layout == "bank";
-    TotalsOptions {
-        summary: if bank {
-            vec![
-                item(OpeningBalance, "Opening balance"),
-                item(MoneyIn, "Money in"),
-                item(MoneyOut, "Money out"),
-                item(ClosingBalance, "Closing balance"),
-                item(Count, "Transactions"),
-            ]
-        } else {
-            vec![
-                item(Count, "Transactions"),
-                item(MoneyIn, "Money in"),
-                item(MoneyOut, "Money out"),
-                item(Net, "Net"),
-                item(OpeningBalance, "Opening balance, {period.from}"),
-                item(ClosingBalance, "Closing balance, {period.to}"),
-            ]
-        },
-        summary_title: if bank { "Summary" } else { "" }.into(),
-        table_row: true,
-        table_row_label: "Totals".into(),
-        subtotals: true,
-        subtotal_label: "Subtotal".into(),
-        opening_row_label: "Balance brought forward".into(),
-    }
-}
-
-/// A summary figure, ready to print.
-#[derive(Serialize, Debug, Clone, PartialEq)]
-pub struct SummaryFigure {
-    pub key: &'static str,
-    pub label: String,
-    pub value: String,
 }
 
 /// A column of the transaction table: what it shows, and its heading.
@@ -336,32 +736,22 @@ impl ColumnKey {
     }
 }
 
-/// The columns a new template starts with, for each layout.
-pub fn default_columns(layout: &str) -> Vec<Column> {
+/// The columns a new template starts with: money out and in apart, and the running balance.
+pub fn starter_columns() -> Vec<Column> {
     use ColumnKey::*;
-    let keys: &[(ColumnKey, &str)] = if layout == "bank" {
-        &[
-            (Date, "Date"),
-            (Description, "Description"),
-            (Debit, "Money out"),
-            (Credit, "Money in"),
-            (Balance, "Balance"),
-        ]
-    } else {
-        &[
-            (Date, "Date"),
-            (EffectiveDate, "Effective"),
-            (Description, "Description"),
-            (Type, "Category"),
-            (Amount, "Amount"),
-        ]
-    };
-    keys.iter()
-        .map(|&(key, label)| Column {
-            key,
-            label: label.into(),
-        })
-        .collect()
+    [
+        (Date, "Date"),
+        (Description, "Description"),
+        (Debit, "Money out"),
+        (Credit, "Money in"),
+        (Balance, "Balance"),
+    ]
+    .iter()
+    .map(|&(key, label)| Column {
+        key,
+        label: label.into(),
+    })
+    .collect()
 }
 
 /// Which date decides what's in the period, the balances, and the running balance's order.
@@ -485,7 +875,7 @@ pub struct Header {
     pub title: String,
     pub subtitle: String,
     pub footer: String,
-    pub fields: Vec<Field>,
+    pub blocks: Vec<FieldBlock>,
     pub organisation: String,
     pub account: AccountInfo,
     pub currency: String,
@@ -503,40 +893,12 @@ pub struct Header {
 const NO_TYPE: &str = "No category";
 const EVERYTHING: &str = "All transactions in the bank account";
 
-/// The header fields a new template starts with, for each layout.
-pub fn default_fields(layout: &str) -> Vec<Field> {
-    let f = |label: &str, value: &str| Field {
-        label: label.into(),
-        value: value.into(),
-    };
-    if layout == "bank" {
-        vec![
-            f("Account holder", "{account.holder}"),
-            f("Account number", "{account.number}"),
-            f("Product name", "{account.product}"),
-            f("Transaction date range", "{period.from} - {period.to}"),
-            f("Opening balance", "{balance.opening}"),
-            f("Available balance", "{balance.closing}"),
-        ]
-    } else {
-        vec![
-            f("Organisation", "{org.name}"),
-            f("Account", "{account.name}"),
-            f("Account number", "{account.number}"),
-            f("Period", "{period.from} to {period.to}"),
-            f("Selection", "{selection}"),
-            f("Currency", "{currency}"),
-            f("Generated", "{generated}"),
-        ]
-    }
-}
-
 /// The statement for `lines`, in the order given (grouped by type, groups in order of first
 /// appearance, when asked).
 pub fn build(header: Header, lines: &[Line]) -> StatementData {
-    let style = header.options.date_style;
+    let date_format = header.options.date_format.clone();
     let symbol = header.options.currency_symbol.clone();
-    let label = |iso: &str| date_label_in(iso, style);
+    let label = |iso: &str| format_date(iso, &date_format);
     let money = |cents: i64| format_money(cents, &symbol);
 
     let period = header
@@ -660,22 +1022,24 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
             "period.to",
             period.as_ref().map(|p| p.to.clone()).unwrap_or_default(),
         ),
+        // Empty without a starting balance, so a field with only a balance drops out.
         (
             "balance.opening",
             balances
                 .as_ref()
                 .map(|b| b.opening.clone())
-                .unwrap_or_else(|| "—".into()),
+                .unwrap_or_default(),
         ),
         (
             "balance.closing",
             balances
                 .as_ref()
                 .map(|b| b.closing.clone())
-                .unwrap_or_else(|| "—".into()),
+                .unwrap_or_default(),
         ),
         ("total.in", money(sums.money_in)),
-        ("total.out", money(sums.money_out)),
+        // Without its minus sign: "Money out R 120.00".
+        ("total.out", money(-sums.money_out)),
         ("total.net", money(sums.money_in + sums.money_out)),
         ("count", sums.count.to_string()),
         (
@@ -690,40 +1054,34 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
     ]);
     // Templates are checked when saved; anything that still doesn't fill in prints as typed.
     let fill = |text: &str| vars::fill(text, &vars).unwrap_or_else(|_| text.to_string());
-    options.totals.summary_title = fill(&options.totals.summary_title);
     options.totals.table_row_label = fill(&options.totals.table_row_label);
     options.totals.subtotal_label = fill(&options.totals.subtotal_label);
     options.totals.opening_row_label = fill(&options.totals.opening_row_label);
-    let summary = options
-        .totals
-        .summary
+    let blocks = header
+        .blocks
         .iter()
-        .filter_map(|item| {
-            let value = match item.key {
-                SummaryKey::Count => sums.count.to_string(),
-                SummaryKey::MoneyIn => money(sums.money_in),
-                SummaryKey::MoneyOut => money(-sums.money_out),
-                SummaryKey::Net => money(sums.money_in + sums.money_out),
-                SummaryKey::OpeningBalance => balances.as_ref()?.opening.clone(),
-                SummaryKey::ClosingBalance => balances.as_ref()?.closing.clone(),
-            };
-            Some(SummaryFigure {
-                key: item.key.name(),
-                label: fill(&item.label),
-                value,
-            })
+        .map(|b| FieldBlock {
+            caption: fill(&b.caption),
+            fields: b
+                .fields
+                .iter()
+                .map(|f| Field {
+                    label: fill(&f.label),
+                    value: fill(&f.value).trim().to_string(),
+                    ..f.clone()
+                })
+                .filter(|f| !f.value.is_empty())
+                .collect(),
+            ..b.clone()
         })
-        .collect();
-    let fields = header
-        .fields
-        .iter()
-        .map(|f| Field {
-            label: fill(&f.label),
-            value: fill(&f.value).trim().to_string(),
-        })
-        .filter(|f| !f.value.is_empty())
+        .filter(|b| !b.fields.is_empty())
         .collect();
 
+    let heading_text = options
+        .table_heading_color
+        .as_deref()
+        .and_then(contrast_text)
+        .map(str::to_string);
     StatementData {
         provenance: format!(
             "Prepared by {} from imported bank data · {generated_label}",
@@ -734,7 +1092,7 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
         title: fill(&header.title),
         subtitle: fill(&header.subtitle),
         footer: fill(&header.footer),
-        fields,
+        blocks,
         organisation: header.organisation,
         account: header.account,
         currency: header.currency,
@@ -744,11 +1102,11 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
         logo: header.logo,
         letterhead: header.letterhead,
         totals: totals(lines.iter()),
-        summary,
         balances,
         by_type,
         groups,
         has_hand_added: lines.iter().any(|l| l.hand_added),
+        heading_text,
     }
 }
 
@@ -821,23 +1179,5 @@ pub fn format_money(cents: i64, symbol: &str) -> String {
 
 /// `2024-03-01` -> `1 Mar 2024` (anything else is returned as is).
 pub fn date_label(iso: &str) -> String {
-    date_label_in(iso, DateStyle::Short)
-}
-
-/// `2024-03-01` -> `1 Mar 2024` or `01 Mar 2024` (anything else is returned as is).
-pub fn date_label_in(iso: &str, style: DateStyle) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let parts: Vec<&str> = iso.split('-').collect();
-    match parts.as_slice() {
-        [y, m, d] if y.len() == 4 => match (m.parse::<usize>(), d.parse::<u32>()) {
-            (Ok(m @ 1..=12), Ok(d)) => match style {
-                DateStyle::Short => format!("{d} {} {y}", MONTHS[m - 1]),
-                DateStyle::Padded => format!("{d:02} {} {y}", MONTHS[m - 1]),
-            },
-            _ => iso.to_string(),
-        },
-        _ => iso.to_string(),
-    }
+    format_date(iso, DEFAULT_DATE_FORMAT)
 }

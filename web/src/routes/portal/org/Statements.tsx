@@ -443,7 +443,7 @@ function UploadPanel(props: {
                       <li class="flex items-baseline gap-3 text-muted-foreground">
                         <span class="w-24 shrink-0 whitespace-nowrap">{formatDate(t.date)}</span>
                         <span class="min-w-0 flex-1 whitespace-pre-wrap break-words line-through decoration-muted-foreground/50">{t.description}</span>
-                        <span class="shrink-0 whitespace-nowrap font-mono tabular-nums">{formatAmount(t.amount)}</span>
+                        <span class="shrink-0 whitespace-nowrap font-mono tabular-nums">{formatAmount(t.amount_cents)}</span>
                         <Show when={t.stored}>
                           <span class="shrink-0 text-xs text-amber-600 dark:text-amber-400" title="Saved before the exclusion existed: it stays until deleted. Use ▶ on the exclusion below to see and delete saved rows it matches.">
                             saved earlier

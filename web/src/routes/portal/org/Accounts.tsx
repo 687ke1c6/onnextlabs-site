@@ -7,14 +7,14 @@ import { Button } from "~/components/ui/button";
 import { can } from "~/lib/orgs";
 import { type Account, deleteAccount, fetchAccountDeleteImpact, formatDate, formatMoney } from "~/lib/statements";
 import { cn, settled } from "~/lib/utils";
-import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
-import { AccountDialog, type AccountState, StatementsShell } from "~/routes/portal/org/StatementsShell";
+import { AccountDialog, type AccountState } from "~/routes/portal/org/StatementsShell";
 
 const ICON_BUTTON =
   "flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-function AccountsList(props: { state: AccountState }) {
+/** The org's bank accounts: create, edit, delete, and pick the one the Statements pages show. */
+export function AccountsSection(props: { state: AccountState }) {
   const org = useOrg();
   const editable = can(org, "write-statements");
   // The dialog: null = closed, "new" = create, an account = edit.
@@ -23,13 +23,16 @@ function AccountsList(props: { state: AccountState }) {
   const list = () => settled(props.state.accounts) ?? [];
 
   return (
-    <section class="mt-6 flex flex-col gap-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="max-w-2xl text-sm text-muted-foreground">
+    <section id="accounts" class="flex scroll-mt-6 flex-col gap-4">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+        <h2 class="text-lg font-semibold tracking-tight">Bank accounts</h2>
+        <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
           Statements are uploaded into a bank account. Its identifier (usually the bank account number) is checked against the account
           number a statement states. Each bank account has its own category rules; the categories are shared. Holder, product and starting
           balance are for printed statements.
         </p>
+        </div>
         <Show when={editable}>
           <Button size="sm" onClick={() => setEditing("new")}>
             <Plus size={16} /> New bank account
@@ -139,15 +142,5 @@ function AccountsList(props: { state: AccountState }) {
         onClose={() => setDeleting(null)}
       />
     </section>
-  );
-}
-
-/** /portal/<org>/statements/accounts. Viewing needs `read-statements`; changes `write-statements`. */
-export function AccountsPage() {
-  const org = useOrg();
-  return (
-    <Allowed when={can(org, "read-statements")}>
-      <StatementsShell>{(state) => <AccountsList state={state} />}</StatementsShell>
-    </Allowed>
   );
 }

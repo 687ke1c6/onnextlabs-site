@@ -1,23 +1,45 @@
-// The built-in statement template. Everything comes from /data.json (statements-pdf data.rs):
-// strings are ready to print, and totals are already worked out.
+// The statement layout. Everything comes from /data.json (statements-pdf data.rs): strings are
+// ready to print, totals are already worked out, and the template's styles say how text and
+// blocks look.
 //
-// To make your own, start from a copy of this file: keep the `data` fields you need and change
-// the layout freely.
+// From the top: the logo and title, the template's field blocks one under the other (e.g. the
+// account's details, then a summary of the balances), the totals by category (when asked for),
+// then the rows in the template's columns.
 
 #let data = json("/data.json")
 #let opt = data.options
-#let muted = luma(95)
-#let rule = 0.5pt + luma(170)
+#let ts = opt.text_styles
+#let muted = rgb("#5f5f5f")
+#let rule = 0.5pt + luma(175)
+// The template's colours: the table's heading row, and every other row. Either can be none.
+#let band = if opt.table_heading_color != none { rgb(opt.table_heading_color) }
+#let shade = if opt.table_shading_color != none { rgb(opt.table_shading_color) }
+#let heading-text = if data.heading_text != none { rgb(data.heading_text) } else { black }
+
+// Text in one of the template's styles: its font (or the template's), size, colour, bold and
+// italic. `plain` ignores bold and italic.
+#let styled(st, body, plain: false) = text(
+  font: if st.font != "" { st.font } else { opt.font },
+  size: st.size * 1pt,
+  fill: rgb(st.color),
+  weight: if st.bold and not plain { "semibold" } else { "regular" },
+  style: if st.italic and not plain { "italic" } else { "normal" },
+  body,
+)
+// Figures line up in columns.
+#let amt(s) = text(number-width: "tabular", s)
+#let label(s) = text(fill: muted, s)
 
 #set document(title: (if data.title != "" { data.title } else { "Statement" }) + " – " + data.account.name, author: data.organisation)
-#set text(font: "Libertinus Serif", size: 9.5pt, lang: "en")
+#set text(font: opt.font, size: 9.5pt, lang: "en")
+
 // A letterhead PDF behind the pages, full size (scaled to fit if its page size differs): one of
 // its pages behind the first page, and maybe one behind the rest. The margins keep the
 // statement clear of it.
 #let letterhead = data.letterhead
 #set page(
-  paper: opt.paper,
-  margin: (x: 18mm, top: opt.margin_top_mm * 1mm, bottom: opt.margin_bottom_mm * 1mm),
+  paper: "a4",
+  margin: (left: opt.margin_left_mm * 1mm, right: opt.margin_right_mm * 1mm, top: opt.margin_top_mm * 1mm, bottom: opt.margin_bottom_mm * 1mm),
   background: if letterhead != none {
     context {
       let p = if here().page() == 1 { letterhead.first } else { letterhead.later }
@@ -25,85 +47,101 @@
     }
   },
   footer: context {
-    set text(size: 8pt, fill: muted)
+    set text(size: ts.footer.size * 1pt, fill: muted)
     line(length: 100%, stroke: rule)
     v(-4pt)
     if data.footer != "" {
-      data.footer
+      styled(ts.footer, data.footer)
       linebreak()
     }
     grid(
       columns: (1fr, auto),
       column-gutter: 12pt,
-      // Every layout prints the provenance line.
-      [#data.account.name · #data.provenance],
-      [Page #counter(page).display("1 of 1", both: true)],
+      // Every statement prints the provenance line.
+      styled(ts.footer, data.provenance, plain: true),
+      styled(ts.footer, [Page #counter(page).display("1 of 1", both: true)], plain: true),
     )
   },
 )
 
-// Figures line up in columns.
-#let amt(s) = text(number-width: "tabular", s)
-#let label(s) = text(fill: muted, s)
-
 // ---- header ----
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 12pt,
-  align: (left + bottom, right + bottom),
-  {
-    // The title is optional (e.g. a letterhead already says what this is).
-    if data.title != "" { text(size: 18pt, weight: "semibold", data.title) }
-    if data.title != "" and data.subtitle != "" { linebreak() }
-    if data.subtitle != "" { text(size: 11pt, fill: muted, data.subtitle) }
-  },
-  if data.logo != none { image("/" + data.logo, height: 16mm) },
-)
-
-#v(4pt)
-#line(length: 100%, stroke: rule)
-#v(2pt)
-
-// The template's header fields, filled in.
-#grid(
-  columns: (auto, 1fr),
-  column-gutter: 14pt,
-  row-gutter: 6pt,
-  ..data.fields.map(f => (label(f.label), f.value)).flatten(),
-)
-
-// ---- totals ----
-
-#v(10pt)
-#let total-box(name, value) = block(
-  width: 100%,
-  inset: (x: 8pt, y: 7pt),
-  stroke: rule,
-  radius: 2pt,
-  {
-    label(text(size: 8pt, name))
-    linebreak()
-    text(size: 12pt, weight: "semibold", amt(value))
-  },
-)
-// The template's summary figures (balances come from all the account's rows, whatever was
-// printed), up to four to a row.
-#let summary = data.summary
-#if summary.len() > 0 {
-  if opt.totals.summary_title != "" {
-    text(size: 11pt, weight: "semibold", opt.totals.summary_title)
-    v(2pt)
+// The title is optional (e.g. a letterhead already says what this is).
+#let title-block = {
+  if data.title != "" { styled(ts.title, data.title) }
+  if data.title != "" and data.subtitle != "" { linebreak() }
+  if data.subtitle != "" { styled(ts.subtitle, data.subtitle) }
+}
+// The logo, anchored where the template says: on the right of the title (the default), on its
+// left (the title then goes right), centred above it, or across the page above it (left to right).
+// Anchored to one side it keeps its shape (one height, its own width); across the page it keeps its
+// proportions (its height follows the width) unless the template says to stretch it.
+#if data.logo == none {
+  title-block
+} else {
+  let logo = image("/" + data.logo, height: 15mm)
+  if opt.logo_position == "stretch" {
+    if opt.logo_keep_aspect {
+      image("/" + data.logo, width: 100%)
+    } else {
+      image("/" + data.logo, width: 100%, height: 15mm, fit: "stretch")
+    }
+    if data.title != "" or data.subtitle != "" {
+      v(6pt)
+      title-block
+    }
+  } else if opt.logo_position == "left" {
+    grid(columns: (auto, 1fr), column-gutter: 12pt, align: (left + bottom, right + bottom), logo, title-block)
+  } else if opt.logo_position == "center" {
+    align(center, logo)
+    if data.title != "" or data.subtitle != "" {
+      v(6pt)
+      align(center, title-block)
+    }
+  } else {
+    grid(columns: (1fr, auto), column-gutter: 12pt, align: (left + bottom, right + bottom), title-block, logo)
   }
-  grid(
-    columns: (1fr,) * calc.min(summary.len(), 4),
-    column-gutter: 8pt,
-    row-gutter: 6pt,
-    ..summary.map(f => total-box(f.label, f.value)),
+}
+#v(8pt)
+
+// A block of label / value rows in its style: a caption at the top, then the rows, all in the
+// block's box. A block of figures lines its values up on the right of their column.
+#let pairs(b) = {
+  let f = b.box
+  let figures = b.figures
+  block(
+    width: 100%,
+    inset: f.padding_pt * 1pt,
+    fill: if f.fill != none { rgb(f.fill) },
+    stroke: if f.border_color != none { f.border_pt * 1pt + rgb(f.border_color) },
+    radius: 2pt,
+    {
+      if b.caption != "" {
+        styled(b.caption_style, b.caption)
+        v(2pt)
+      }
+      grid(
+        columns: if figures { (auto, auto) } else { (auto, 1fr) },
+        column-gutter: b.gap_pt * 1pt,
+        row-gutter: 6pt,
+        align: (left, if figures { right } else { left }),
+        ..b.fields.map(r => (
+          styled(r.label_style, r.label),
+          styled(r.value_style, if figures { amt(r.value) } else { r.value }),
+        )).flatten(),
+      )
+    },
   )
 }
 
-// ---- totals by type ----
+// The field blocks, one under the other (balances come from all the account's rows, whatever was
+// printed). data.rs leaves out blocks with no rows.
+#for (i, b) in data.blocks.enumerate() {
+  if i > 0 { v(8pt) }
+  pairs(b)
+}
+
+// ---- totals by category ----
 
 #if opt.summary and data.by_type.len() > 0 {
   v(10pt)
@@ -114,12 +152,10 @@
     stroke: none,
     inset: (x: 5pt, y: 3.5pt),
     align: (x, y) => if x == 0 { left } else { right },
-    fill: (x, y) => if y > 0 and calc.even(y) { luma(246) },
+    fill: (x, y) => if y > 0 and calc.even(y) { shade },
     table.header(..([Category], [Rows], [Money in], [Money out], [Net]).map(h => text(weight: "semibold", h))),
     table.hline(stroke: rule),
-    ..data.by_type
-      .map(t => (t.name, amt(str(t.count)), amt(t.money_in), amt(t.money_out), amt(t.net)))
-      .flatten(),
+    ..data.by_type.map(t => (t.name, amt(str(t.count)), amt(t.money_in), amt(t.money_out), amt(t.net))).flatten(),
     table.hline(stroke: rule),
     text(weight: "semibold")[Total],
     amt(str(data.totals.count)),
@@ -131,10 +167,7 @@
 
 // ---- transactions ----
 
-#v(10pt)
-#text(size: 11pt, weight: "semibold")[Transactions]
-#v(2pt)
-
+#v(12pt)
 // The template's columns, in order (data.rs leaves out balance unless a running balance can
 // print, and type when grouped).
 #let cols = opt.columns
@@ -186,13 +219,17 @@
   strong: true,
 ) }
 
+// The rows' size (the heading row has its own).
+#set text(size: ts.table_rows_size * 1pt)
 #table(
   columns: widths,
   stroke: none,
-  inset: (x: 5pt, y: 3.5pt),
+  inset: (x: 5pt, y: 4pt),
   align: (x, y) => if is-num(cols.at(x)) { right } else { left },
-  table.header(..cols.map(c => text(weight: "semibold", c.label))),
-  table.hline(stroke: rule),
+  fill: (x, y) => if y == 0 { band } else if calc.even(y) { shade },
+  table.header(..cols.map(c => text(fill: heading-text, weight: "semibold", size: ts.table_heading_size * 1pt, c.label))),
+  // Without a fill, a rule under the heading.
+  ..if band == none { (table.hline(stroke: rule),) },
   ..opening-line,
   ..body-rows,
   ..if totals-line != none { (table.hline(stroke: rule), ..totals-line) },

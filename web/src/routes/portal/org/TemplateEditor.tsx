@@ -1,30 +1,38 @@
 import { createEffect, createMemo, createResource, createSignal, For, type JSX, Show, untrack } from "solid-js";
 import { createStore, produce, reconcile, unwrap } from "solid-js/store";
 import { Link, useParams } from "@tanstack/solid-router";
-import ArrowDown from "lucide-solid/icons/arrow-down";
 import ArrowLeft from "lucide-solid/icons/arrow-left";
-import ArrowUp from "lucide-solid/icons/arrow-up";
 import Eye from "lucide-solid/icons/eye";
 import Loader2 from "lucide-solid/icons/loader-circle";
 import Plus from "lucide-solid/icons/plus";
-import X from "lucide-solid/icons/x";
+import Upload from "lucide-solid/icons/upload";
+import { ReorderRow } from "~/components/Reorder";
 import { Button } from "~/components/ui/button";
-import { fetchAllDocuments } from "~/lib/documents";
+import { type DocumentItem, fetchAllDocuments, uploadDocument } from "~/lib/documents";
 import { can } from "~/lib/orgs";
+import { createReorder, moveItem } from "~/lib/reorder";
 import {
+  type BlockStyle,
   type ColumnKey,
-  type SummaryKey,
+  type FieldBlock,
+  contrastText,
+  labelStyle,
+  MUTED,
+  plainStyle,
   fetchOrgTransactions,
+  formatDatePattern,
+  normalizeColor,
   fetchTemplate,
   fetchTemplates,
   printStatementPdf,
   saveTemplate,
   type TemplateSettings,
 } from "~/lib/statements";
-import { cn, settled } from "~/lib/utils";
+import { cn, selectValue, settled } from "~/lib/utils";
 import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
-import { type AccountState, StatementsShell } from "~/routes/portal/org/StatementsShell";
+import { BlockLook, NumberInput, TextField } from "~/routes/portal/org/TemplateControls";
+import { type AccountState, useStatementAccount } from "~/routes/portal/org/StatementsShell";
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 const IMAGE = /\.(png|jpe?g|gif|svg|webp)$/i;
@@ -35,40 +43,150 @@ const PREVIEW_ROWS = 30;
 
 const fieldClass =
   "h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
-const iconButton =
-  "flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground disabled:opacity-40";
+/** A block with no caption and no box (statements-pdf BlockStyle's default). A new object each time. */
+const plainBlock = (): BlockStyle => ({
+  caption: "",
+  caption_style: { ...plainStyle(), bold: true },
+  box: { border_color: null, border_pt: 0.5, fill: null, padding_pt: 0 },
+  gap_pt: 14,
+});
 
-const BLANK: TemplateSettings = {
+/**
+ * Until the template loads. New objects every time, none shared: the store's `reconcile` fills
+ * the loaded template into these objects in place, so two places holding one object would stay
+ * one (typing in one caption would change the other).
+ */
+const blank = (): TemplateSettings => ({
   name: "",
-  layout: "standard",
-  title: "Statement",
+  title: "",
   subtitle: "",
-  header_fields: [],
+  blocks: [],
   footer: "",
   logo_document_id: null,
   letterhead_document_id: null,
   letterhead_every_page: true,
   margin_top_mm: 18,
   margin_bottom_mm: 22,
-  paper: "a4",
+  margin_left_mm: 16,
+  margin_right_mm: 16,
   columns: [],
   totals: {
-    summary: [],
-    summary_title: "",
     table_row: true,
     table_row_label: "Totals",
     subtotals: true,
     subtotal_label: "Subtotal",
     opening_row_label: "Balance brought forward",
   },
-  show_summary: true,
+  show_summary: false,
   group_by_type: false,
-  date_style: "short",
+  date_format: "DD MMM YYYY",
+  font: "Libertinus Serif",
+  logo_position: "right",
+  logo_keep_aspect: true,
+  table_heading_color: null,
+  table_shading_color: null,
+  text_styles: {
+    title: { ...plainStyle(17), bold: true },
+    subtitle: { ...plainStyle(10.5), color: MUTED },
+    footer: { ...plainStyle(7.5), color: MUTED },
+    table_heading_size: 9.5,
+    table_rows_size: 9.5,
+  },
   currency_symbol: "",
-};
+});
+
+/** The Text section's rows. */
+const TEXTS = [
+  { key: "title", label: "Title", placeholder: "None, e.g. when the letterhead has one" },
+  { key: "subtitle", label: "Subtitle", placeholder: "None, e.g. {account.name}" },
+  { key: "footer", label: "Footer", placeholder: "None, e.g. Prepared for SARS" },
+] as const;
+
+/** The page's margins, in mm: the top and bottom can take a letterhead's; the sides leave room for the table. */
+const MARGINS = [
+  { key: "margin_top_mm", label: "Top", max: 150, hint: "Room for a letterhead's heading" },
+  { key: "margin_right_mm", label: "Right", max: 60, hint: "" },
+  { key: "margin_bottom_mm", label: "Bottom", max: 150, hint: "The footer sits in it" },
+  { key: "margin_left_mm", label: "Left", max: 60, hint: "" },
+] as const;
 
 /** A copy without the store's proxies, to compare and send. */
 const plain = (s: TemplateSettings): TemplateSettings => structuredClone(unwrap(s));
+
+/** Where logos and letterheads uploaded from a template go in Documents. */
+const BRANDING_FOLDER = "Branding";
+
+/**
+ * A picker (`children`) with an "Upload…" button beside it, for people who can add to Documents:
+ * the file goes into Documents / Branding and comes back to be picked.
+ */
+function PickOrUpload(props: {
+  accept: string;
+  /** The file names it takes, e.g. images. */
+  matches: RegExp;
+  /** e.g. "an image (PNG, JPEG, GIF, SVG or WebP)". */
+  kind: string;
+  /** Largest file printing uses (statement_templates.rs MAX_LOGO_BYTES / MAX_LETTERHEAD_BYTES). */
+  maxMb: number;
+  onUploaded: (doc: DocumentItem) => Promise<void> | void;
+  children: JSX.Element;
+}) {
+  const org = useOrg();
+  const canUpload = can(org, "write-docs");
+  const [progress, setProgress] = createSignal<number | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  let input!: HTMLInputElement;
+  const pick = async (files: FileList | null) => {
+    const file = files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (!props.matches.test(file.name)) {
+      setError(`That isn't ${props.kind}.`);
+      return;
+    }
+    // Printing leaves out a larger one, so don't take it.
+    if (file.size > props.maxMb * 1024 * 1024) {
+      setError(`That's too big: at most ${props.maxMb} MB.`);
+      return;
+    }
+    setError(null);
+    setProgress(0);
+    try {
+      const doc = await uploadDocument(org.slug, file, BRANDING_FOLDER, setProgress);
+      await props.onUploaded(doc);
+    } catch (e) {
+      setError(errorText(e, "Couldn't upload it."));
+    } finally {
+      setProgress(null);
+    }
+  };
+  return (
+    <div class="flex flex-col gap-1">
+      <div class="flex items-center gap-2">
+        <div class="min-w-0 flex-1">{props.children}</div>
+        <Show when={canUpload}>
+          <input ref={input} type="file" accept={props.accept} class="hidden" onChange={(e) => void pick(e.currentTarget.files)} />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={progress() !== null}
+            onClick={() => input.click()}
+            title={`Upload ${props.kind} to Documents / ${BRANDING_FOLDER} and use it`}
+          >
+            <Show when={progress() !== null} fallback={<Upload size={14} />}>
+              <Loader2 size={14} class="animate-spin" />
+            </Show>
+            {progress() !== null ? `Uploading… ${Math.round(progress()! * 100)}%` : "Upload…"}
+          </Button>
+        </Show>
+      </div>
+      <Show when={error()}>
+        <span class="text-xs text-red-500">{error()}</span>
+      </Show>
+    </div>
+  );
+}
 
 function Section(props: { title: string; hint?: JSX.Element; children: JSX.Element }) {
   return (
@@ -90,6 +208,12 @@ function Section(props: { title: string; hint?: JSX.Element; children: JSX.Eleme
  * account the Statements pages show, with it, into a new tab.
  */
 function Editor(props: { id: number; state: AccountState }) {
+  // The bank account "Save and preview" prints: the one the Statements pages show, unless picked here.
+  const [previewId, setPreviewId] = createSignal<number | null>(null);
+  const previewAccount = () => {
+    const list = settled(props.state.accounts) ?? [];
+    return list.find((a) => a.id === previewId()) ?? props.state.account() ?? undefined;
+  };
   const org = useOrg();
   const editable = can(org, "write-statements");
   // Picking a logo or letterhead lists Documents.
@@ -97,15 +221,30 @@ function Editor(props: { id: number; state: AccountState }) {
 
   const [loaded, { mutate }] = createResource(() => props.id, (id) => fetchTemplate(org.slug, id));
   const [choices] = createResource(() => org.slug, fetchTemplates);
-  const [docs] = createResource(() => (canPick ? org.slug : undefined), fetchAllDocuments);
+  const [docs, { refetch: refetchDocs }] = createResource(() => (canPick ? org.slug : undefined), fetchAllDocuments);
+  // An uploaded file is picked once the list has it (so the picker can show it).
+  const useUploaded = async (doc: DocumentItem, field: "logo_document_id" | "letterhead_document_id") => {
+    await refetchDocs();
+    setS(field, doc.id);
+  };
   const images = () => settled(docs)?.filter((d) => IMAGE.test(d.filename));
   const pdfs = () => settled(docs)?.filter((d) => PDF.test(d.filename));
   const variables = () => settled(choices)?.variables ?? [];
-  const layouts = () => settled(choices)?.layouts ?? [];
   const columnChoices = () => settled(choices)?.columns ?? [];
-  const figureChoices = () => settled(choices)?.summary_figures ?? [];
+  const dateTokens = () => settled(choices)?.date_tokens ?? [];
+  // What each part of a date format prints, for the date format's tooltip.
+  const dateHelp = () =>
+    dateTokens()
+      .map((t) => `${t.name} ${t.label}`)
+      .join(" · ") + ". Anything else prints as typed; [text in brackets] prints as it is.";
+  const fonts = () => settled(choices)?.fonts ?? [];
+  const logoPositions = () => settled(choices)?.logo_positions ?? [];
+  const fontAbout = () => fonts().find((f) => f.name === s.font)?.label;
+  // Today in the template's date format (null: an unclosed bracket).
+  const today = new Date().toISOString().slice(0, 10);
+  const dateExample = () => (s.date_format.trim() ? formatDatePattern(today, s.date_format) : "");
 
-  const [s, setS] = createStore<TemplateSettings>({ ...BLANK });
+  const [s, setS] = createStore<TemplateSettings>(blank());
   // What was last loaded or saved, to tell when there are changes.
   const [saved, setSaved] = createSignal<string>("");
   const [busy, setBusy] = createSignal<"saving" | "preview" | null>(null);
@@ -119,10 +258,11 @@ function Editor(props: { id: number; state: AccountState }) {
     setS(reconcile(settings));
     // Untracked: reading the store here would re-run this on every edit, so nothing would ever
     // count as a change (and Save would stay disabled).
-    setSaved(untrack(() => JSON.stringify(plain(s))));
+    setSaved(untrack(() => JSON.stringify(s)));
   });
-  const dirty = createMemo(() => !!saved() && JSON.stringify(plain(s)) !== saved());
-  const isStandard = () => s.layout !== "bank";
+  // Read through the store, not `plain` (`unwrap` isn't tracked, so this would never re-run and
+  // Save would stay disabled). Stringifying the store reads every field, nested ones too.
+  const dirty = createMemo(() => !!saved() && JSON.stringify(s) !== saved());
   const logoName = () => {
     const l = settled(loaded)?.logo;
     return l && settled(loaded)?.logo_document_id === s.logo_document_id ? place(l) : null;
@@ -150,23 +290,33 @@ function Editor(props: { id: number; state: AccountState }) {
     });
   };
 
-  /** Moves item `i` of a list by `by` places. */
-  const move = <T,>(list: T[], i: number, by: number) => {
-    const j = i + by;
-    if (j < 0 || j >= list.length) return;
-    [list[i], list[j]] = [list[j], list[i]];
+  // Dragging blocks and columns into order (each block's fields have their own, below).
+  const blockOrder = createReorder((from, to) => setS("blocks", produce((list) => moveItem(list, from, to))));
+  const columnOrder = createReorder((from, to) => setS("columns", produce((list) => moveItem(list, from, to))));
+  // A new field looks like the last one in its block.
+  const addField = (b: number) => {
+    const last = s.blocks[b].fields.at(-1);
+    setS("blocks", b, "fields", (list) => [
+      ...list,
+      {
+        label: "",
+        value: "",
+        label_style: last ? { ...last.label_style } : labelStyle(),
+        value_style: last ? { ...last.value_style } : plainStyle(),
+      },
+    ]);
   };
+  const addBlock = () =>
+    setS("blocks", (list) => [
+      ...list,
+      { ...plainBlock(), figures: false, fields: [{ label: "", value: "", label_style: labelStyle(), value_style: plainStyle() }] } satisfies FieldBlock,
+    ]);
   const unusedColumns = () => columnChoices().filter((c) => !s.columns.some((x) => x.key === c.key));
   const columnInfo = (key: ColumnKey) => columnChoices().find((c) => c.key === key);
-  const unusedFigures = () => figureChoices().filter((c) => !s.totals.summary.some((x) => x.key === c.key));
-  const figureInfo = (key: SummaryKey) => figureChoices().find((c) => c.key === key);
   const hasBalance = () => s.columns.some((c) => c.key === "balance");
 
+  // Numbers can't be blank or out of range (NumberInput), so there's nothing to check here first.
   const save = async () => {
-    // An empty or partly typed number is NaN, which would reach the server as null.
-    if (![s.margin_top_mm, s.margin_bottom_mm].every((mm) => Number.isInteger(mm) && mm >= 5 && mm <= 150)) {
-      throw new Error("The margins are whole numbers of mm, from 5 to 150.");
-    }
     const view = await saveTemplate(org.slug, props.id, plain(s));
     mutate(view);
   };
@@ -183,7 +333,7 @@ function Editor(props: { id: number; state: AccountState }) {
         setNotice("Saved.");
         return;
       }
-      const account = props.state.account()!;
+      const account = previewAccount()!;
       // Newest first. Every row from the day of the 30th newest on, oldest first.
       const all = await fetchOrgTransactions(org.slug, account.id);
       const from = all[Math.min(PREVIEW_ROWS, all.length) - 1]?.date;
@@ -219,6 +369,44 @@ function Editor(props: { id: number; state: AccountState }) {
     </label>
   );
 
+  /** A colour that can be off: a checkbox, then a picker and its hex code. */
+  const ColorField = (p: { label: string; hint: string; value: string | null; start: string; onChange: (v: string | null) => void }) => (
+    <div class="flex flex-col gap-1">
+      <label class="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          class="h-4 w-4"
+          checked={p.value !== null}
+          disabled={!editable}
+          onChange={(e) => p.onChange(e.currentTarget.checked ? p.start : null)}
+        />
+        {p.label}
+      </label>
+      <Show when={p.value !== null}>
+        <div class="flex items-center gap-2 pl-6">
+          <input
+            type="color"
+            class="h-8 w-10 cursor-pointer rounded border border-input bg-background p-0.5 disabled:cursor-default"
+            aria-label={`${p.label}: pick`}
+            value={normalizeColor(p.value ?? "") ?? "#000000"}
+            disabled={!editable}
+            onInput={(e) => p.onChange(e.currentTarget.value)}
+          />
+          <input
+            class={cn(fieldClass, "w-28 font-mono", normalizeColor(p.value ?? "") === null && "border-red-500")}
+            aria-label={`${p.label}: hex code`}
+            value={p.value ?? ""}
+            maxLength={7}
+            spellcheck={false}
+            disabled={!editable}
+            onInput={(e) => p.onChange(e.currentTarget.value)}
+          />
+        </div>
+      </Show>
+      <span class="pl-6 text-xs text-muted-foreground">{p.hint}</span>
+    </div>
+  );
+
   /** A text input that variables can be inserted into. */
   const VarInput = (p: { value: string; onInput: (v: string) => void; placeholder?: string; label?: string }) => (
     <input
@@ -232,25 +420,12 @@ function Editor(props: { id: number; state: AccountState }) {
     />
   );
 
-  const MoveButtons = (p: { index: number; count: number; onMove: (by: number) => void; onRemove: () => void; what: string }) => (
-    <Show when={editable}>
-      <button type="button" class={iconButton} disabled={p.index === 0} onClick={() => p.onMove(-1)} aria-label={`Move ${p.what} up`}>
-        <ArrowUp size={14} />
-      </button>
-      <button type="button" class={iconButton} disabled={p.index === p.count - 1} onClick={() => p.onMove(1)} aria-label={`Move ${p.what} down`}>
-        <ArrowDown size={14} />
-      </button>
-      <button type="button" class={iconButton} onClick={() => p.onRemove()} aria-label={`Remove ${p.what}`}>
-        <X size={14} />
-      </button>
-    </Show>
-  );
-
   return (
-    <div class="mt-6 flex flex-col gap-4">
+    <div class="flex flex-col gap-4">
       <div class="sticky top-0 z-10 -mx-1 flex flex-wrap items-center gap-2 border-b border-border bg-background/95 px-1 py-3 backdrop-blur">
         <Link
-          to="/portal/$org/statements/templates"
+          to="/portal/$org/banking"
+          hash="templates"
           params={{ org: org.slug }}
           class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
         >
@@ -268,15 +443,28 @@ function Editor(props: { id: number; state: AccountState }) {
         </Show>
         <span class="flex-1" />
         <Show when={editable}>
+          <Show when={(settled(props.state.accounts)?.length ?? 0) > 1}>
+            <label class="flex items-center gap-2 text-sm text-muted-foreground">
+              Preview with
+              <select
+                class="h-8 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                value={String(previewAccount()?.id ?? "")}
+                onChange={(e) => setPreviewId(Number(e.currentTarget.value))}
+                aria-label="Bank account to preview with"
+              >
+                <For each={settled(props.state.accounts) ?? []}>{(a) => <option value={String(a.id)}>{a.name}</option>}</For>
+              </select>
+            </label>
+          </Show>
           <Button
             variant="outline"
             size="sm"
-            disabled={!!busy() || !settled(loaded) || !props.state.account()}
+            disabled={!!busy() || !settled(loaded) || !previewAccount()}
             onClick={() => void run("preview")}
             title={
-              props.state.account()
-                ? `Saves, then prints about the latest ${PREVIEW_ROWS} rows of ${props.state.account()!.name} in a new tab`
-                : "Pick a bank account first"
+              previewAccount()
+                ? `Saves, then prints about the latest ${PREVIEW_ROWS} rows of ${previewAccount()!.name} in a new tab`
+                : "Create a bank account first"
             }
           >
             <Show when={busy() === "preview"} fallback={<Eye size={16} />}>
@@ -307,65 +495,135 @@ function Editor(props: { id: number; state: AccountState }) {
         <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
           <div class="flex min-w-0 flex-col gap-4">
             <Section title="Template">
-              <div class="grid gap-4 sm:grid-cols-2">
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Name</span>
-                  <input class={fieldClass} value={s.name} disabled={!editable} onInput={(e) => setS("name", e.currentTarget.value)} />
-                </label>
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Layout</span>
-                  <select class={fieldClass} value={s.layout} disabled={!editable} onChange={(e) => setS("layout", e.currentTarget.value)}>
-                    <For each={layouts()}>{(l) => <option value={l.name}>{l.label}</option>}</For>
-                  </select>
-                </label>
-              </div>
+              <label class="flex items-center gap-3">
+                <span class="w-[4.5rem] shrink-0 text-xs text-muted-foreground">Name</span>
+                <input class={cn(fieldClass, "h-8 max-w-sm")} value={s.name} disabled={!editable} onInput={(e) => setS("name", e.currentTarget.value)} />
+              </label>
             </Section>
 
-            <Section title="Text" hint="Variables work in all of these.">
-              <div class="grid gap-4 sm:grid-cols-2">
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Title (optional)</span>
-                  <VarInput value={s.title} onInput={(v) => setS("title", v)} placeholder="None, e.g. when the letterhead has one" />
-                </label>
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Subtitle (optional)</span>
-                  <VarInput value={s.subtitle} onInput={(v) => setS("subtitle", v)} placeholder="e.g. {account.name}" />
-                </label>
-                <label class="flex flex-col gap-1 sm:col-span-2">
-                  <span class="text-xs text-muted-foreground">Footer text (optional)</span>
-                  <VarInput value={s.footer} onInput={(v) => setS("footer", v)} placeholder="e.g. Prepared for SARS" />
-                </label>
+            <Section title="Text" hint="Variables work in all of these. The footer is followed by the provenance line and page number.">
+              <div class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2">
+                <For each={TEXTS}>
+                  {(x) => (
+                    <>
+                      <span class="text-xs text-muted-foreground">{x.label}</span>
+                      <TextField
+                        value={s[x.key]}
+                        onInput={(v) => setS(x.key, v)}
+                        onFocus={track((v) => setS(x.key, v))}
+                        placeholder={x.placeholder}
+                        what={x.label}
+                        style={s.text_styles[x.key]}
+                        onStyle={(patch) => setS("text_styles", x.key, patch)}
+                        fonts={fonts()}
+                        editable={editable}
+                      />
+                    </>
+                  )}
+                </For>
               </div>
             </Section>
 
             <Section
-              title="Header fields"
-              hint="The block at the top, label and value. A field whose value comes out empty (e.g. a bank account without a holder) is left out."
+              title="Field blocks"
+              hint={
+                <>
+                  Blocks of label / value rows near the top, one under the other: e.g. the account's details, then a summary of the balances.
+                  A field whose value comes out empty is left out (balances are empty when the bank account has no starting balance), and so is
+                  a block with none left. Figures like <code>{"{total.in}"}</code> and <code>{"{count}"}</code> are in the variables.
+                </>
+              }
             >
-              <div class="flex flex-col gap-2">
-                <For each={s.header_fields}>
-                  {(f, i) => (
-                    <div class="flex items-center gap-2">
-                      <div class="w-2/5">
-                        <VarInput value={f.label} onInput={(v) => setS("header_fields", i(), "label", v)} label={`Label ${i() + 1}`} placeholder="Label" />
-                      </div>
-                      <div class="flex-1">
-                        <VarInput value={f.value} onInput={(v) => setS("header_fields", i(), "value", v)} label={`Value ${i() + 1}`} placeholder="Value" />
-                      </div>
-                      <MoveButtons
-                        index={i()}
-                        count={s.header_fields.length}
-                        what="field"
-                        onMove={(by) => setS("header_fields", produce((list) => move(list, i(), by)))}
-                        onRemove={() => setS("header_fields", (list) => list.filter((_, j) => j !== i()))}
-                      />
-                    </div>
-                  )}
+              <div class="flex flex-col gap-3">
+                <For each={s.blocks}>
+                  {(b, bi) => {
+                    const fieldOrder = createReorder((from, to) => setS("blocks", bi(), "fields", produce((list) => moveItem(list, from, to))));
+                    return (
+                      <ReorderRow
+                        reorder={blockOrder}
+                        index={bi()}
+                        count={s.blocks.length}
+                        what="block"
+                        editable={editable}
+                        onRemove={() => setS("blocks", (list) => list.filter((_, j) => j !== bi()))}
+                      >
+                        <div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h3 class="text-xs font-medium text-muted-foreground">Block {bi() + 1}</h3>
+                            <Check
+                              label="Values on the right, as figures"
+                              value={b.figures}
+                              onChange={(v) => setS("blocks", bi(), "figures", v)}
+                            />
+                          </div>
+                          <BlockLook
+                            block={b}
+                            onChange={(patch) => setS("blocks", bi(), patch)}
+                            onBox={(patch) => setS("blocks", bi(), "box", patch)}
+                            onCaptionStyle={(patch) => setS("blocks", bi(), "caption_style", patch)}
+                            onFocus={track((v) => setS("blocks", bi(), "caption", v))}
+                            fonts={fonts()}
+                            editable={editable}
+                            what={`Block ${bi() + 1}`}
+                            captionPlaceholder="None, e.g. Account details"
+                          />
+                          <div class="flex flex-col gap-2 border-t border-border pt-3">
+                            <For each={b.fields}>
+                              {(f, i) => (
+                                <ReorderRow
+                                  reorder={fieldOrder}
+                                  index={i()}
+                                  count={b.fields.length}
+                                  what="field"
+                                  editable={editable}
+                                  onRemove={() => setS("blocks", bi(), "fields", (list) => list.filter((_, j) => j !== i()))}
+                                >
+                                  <div class="flex flex-wrap items-center gap-2">
+                                    <TextField
+                                      class="min-w-[12rem] flex-[2]"
+                                      value={f.label}
+                                      onInput={(v) => setS("blocks", bi(), "fields", i(), "label", v)}
+                                      onFocus={track((v) => setS("blocks", bi(), "fields", i(), "label", v))}
+                                      placeholder="Label"
+                                      what={`Block ${bi() + 1} field ${i() + 1} label`}
+                                      style={f.label_style}
+                                      onStyle={(patch) => setS("blocks", bi(), "fields", i(), "label_style", patch)}
+                                      fonts={fonts()}
+                                      editable={editable}
+                                    />
+                                    <TextField
+                                      class="min-w-[14rem] flex-[3]"
+                                      value={f.value}
+                                      onInput={(v) => setS("blocks", bi(), "fields", i(), "value", v)}
+                                      onFocus={track((v) => setS("blocks", bi(), "fields", i(), "value", v))}
+                                      placeholder={b.figures ? "Value, e.g. {total.in}" : "Value"}
+                                      what={`Block ${bi() + 1} field ${i() + 1} value`}
+                                      style={f.value_style}
+                                      onStyle={(patch) => setS("blocks", bi(), "fields", i(), "value_style", patch)}
+                                      fonts={fonts()}
+                                      editable={editable}
+                                    />
+                                  </div>
+                                </ReorderRow>
+                              )}
+                            </For>
+                            <Show when={editable && b.fields.length < 20}>
+                              <div>
+                                <Button size="sm" variant="outline" onClick={() => addField(bi())}>
+                                  <Plus size={14} /> Add field
+                                </Button>
+                              </div>
+                            </Show>
+                          </div>
+                        </div>
+                      </ReorderRow>
+                    );
+                  }}
                 </For>
-                <Show when={editable && s.header_fields.length < 20}>
+                <Show when={editable && s.blocks.length < 8}>
                   <div>
-                    <Button size="sm" variant="outline" onClick={() => setS("header_fields", (list) => [...list, { label: "", value: "" }])}>
-                      <Plus size={14} /> Add field
+                    <Button size="sm" variant="outline" onClick={addBlock}>
+                      <Plus size={14} /> Add block
                     </Button>
                   </div>
                 </Show>
@@ -379,33 +637,35 @@ function Editor(props: { id: number; state: AccountState }) {
               <div class="flex flex-col gap-2">
                 <For each={s.columns}>
                   {(c, i) => (
-                    <div class="flex flex-col gap-1">
-                      <div class="flex items-center gap-2">
-                        <span class="w-32 shrink-0 text-sm" title={columnInfo(c.key)?.hint}>
-                          {columnInfo(c.key)?.label ?? c.key}
-                        </span>
-                        <input
-                          class={fieldClass}
-                          value={c.label}
-                          placeholder={columnInfo(c.key)?.label}
-                          aria-label={`Heading for ${columnInfo(c.key)?.label ?? c.key}`}
-                          disabled={!editable}
-                          onInput={(e) => setS("columns", i(), "label", e.currentTarget.value)}
-                        />
-                        <MoveButtons
-                          index={i()}
-                          count={s.columns.length}
-                          what="column"
-                          onMove={(by) => setS("columns", produce((list) => move(list, i(), by)))}
-                          onRemove={() => setS("columns", (list) => list.filter((_, j) => j !== i()))}
-                        />
+                    <ReorderRow
+                      reorder={columnOrder}
+                      index={i()}
+                      count={s.columns.length}
+                      what="column"
+                      editable={editable}
+                      onRemove={() => setS("columns", (list) => list.filter((_, j) => j !== i()))}
+                    >
+                      <div class="flex flex-col gap-1">
+                        <div class="flex items-center gap-2">
+                          <span class="w-32 shrink-0 text-sm" title={columnInfo(c.key)?.hint}>
+                            {columnInfo(c.key)?.label ?? c.key}
+                          </span>
+                          <input
+                            class={fieldClass}
+                            value={c.label}
+                            placeholder={columnInfo(c.key)?.label}
+                            aria-label={`Heading for ${columnInfo(c.key)?.label ?? c.key}`}
+                            disabled={!editable}
+                            onInput={(e) => setS("columns", i(), "label", e.currentTarget.value)}
+                          />
+                        </div>
+                        <Show when={c.key === "balance"}>
+                          <span class="pl-[8.5rem] text-xs text-muted-foreground">
+                            Prints only when the bank account has a starting balance and every row in the period is printed (not grouped by category).
+                          </span>
+                        </Show>
                       </div>
-                      <Show when={c.key === "balance"}>
-                        <span class="pl-[8.5rem] text-xs text-muted-foreground">
-                          Prints only when the bank account has a starting balance and every row in the period is printed (not grouped by category).
-                        </span>
-                      </Show>
-                    </div>
+                    </ReorderRow>
                   )}
                 </For>
                 <Show when={editable && unusedColumns().length > 0}>
@@ -428,6 +688,33 @@ function Editor(props: { id: number; state: AccountState }) {
                   </label>
                 </Show>
               </div>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-sm">
+                <span class="text-xs text-muted-foreground">Text size (pt)</span>
+                <label class="flex items-center gap-1.5">
+                  Headings
+                  <NumberInput
+                    value={s.text_styles.table_heading_size}
+                    min={5}
+                    max={48}
+                    step={0.5}
+                    label="Column headings' size (pt)"
+                    disabled={!editable}
+                    onChange={(v) => setS("text_styles", "table_heading_size", v)}
+                  />
+                </label>
+                <label class="flex items-center gap-1.5">
+                  Rows
+                  <NumberInput
+                    value={s.text_styles.table_rows_size}
+                    min={5}
+                    max={48}
+                    step={0.5}
+                    label="Table rows' size (pt)"
+                    disabled={!editable}
+                    onChange={(v) => setS("text_styles", "table_rows_size", v)}
+                  />
+                </label>
+              </div>
               <Check
                 label="Group rows by category"
                 hint="A heading for each category, then its rows (no Category or Balance column then)"
@@ -436,62 +723,54 @@ function Editor(props: { id: number; state: AccountState }) {
               />
             </Section>
 
-            <Section title="Totals" hint="Which totals the statement has, and what they're called. Labels can use variables.">
-              <div class="flex flex-col gap-2">
-                <h3 class="text-xs font-medium text-muted-foreground">Summary</h3>
-                <p class="-mt-1 text-xs text-muted-foreground">
-                  Figures near the top: boxes in the standard layout, a panel beside the header fields in the bank style. Remove them all for
-                  no summary. Balances show only when the bank account has a starting balance.
-                </p>
-                <label class="flex items-center gap-2">
-                  <span class="w-32 shrink-0 text-sm">Heading</span>
-                  <VarInput value={s.totals.summary_title} onInput={(v) => setS("totals", "summary_title", v)} placeholder="None" />
-                </label>
-                <For each={s.totals.summary}>
-                  {(f, i) => (
-                    <div class="flex items-center gap-2">
-                      <span class="w-32 shrink-0 text-sm" title={figureInfo(f.key)?.hint}>
-                        {figureInfo(f.key)?.label ?? f.key}
-                      </span>
-                      <VarInput
-                        value={f.label}
-                        onInput={(v) => setS("totals", "summary", i(), "label", v)}
-                        label={`Label for ${figureInfo(f.key)?.label ?? f.key}`}
-                        placeholder={figureInfo(f.key)?.label}
-                      />
-                      <MoveButtons
-                        index={i()}
-                        count={s.totals.summary.length}
-                        what="figure"
-                        onMove={(by) => setS("totals", "summary", produce((list) => move(list, i(), by)))}
-                        onRemove={() => setS("totals", "summary", (list) => list.filter((_, j) => j !== i()))}
-                      />
+            <Section title="Colours" hint="The transactions table's colours. Off means none: no fill, no shading.">
+              <div class="grid gap-4 sm:grid-cols-2">
+                <ColorField
+                  label="Heading row"
+                  hint="Its text turns white or black, whichever reads better."
+                  value={s.table_heading_color}
+                  start="#1f3b57"
+                  onChange={(v) => setS("table_heading_color", v)}
+                />
+                <ColorField
+                  label="Shade every other row"
+                  hint="A light colour reads best."
+                  value={s.table_shading_color}
+                  start="#f5f5f5"
+                  onChange={(v) => setS("table_shading_color", v)}
+                />
+              </div>
+              {/* What the table will look like. */}
+              <div class="overflow-hidden rounded-md border border-border text-xs" aria-hidden="true">
+                <div
+                  class="flex gap-6 px-3 py-1.5 font-semibold"
+                  style={{
+                    background: normalizeColor(s.table_heading_color ?? "") ?? "transparent",
+                    color: s.table_heading_color && normalizeColor(s.table_heading_color) ? contrastText(s.table_heading_color) : undefined,
+                    "border-bottom": s.table_heading_color ? undefined : "1px solid var(--color-border)",
+                  }}
+                >
+                  <span class="w-20">Date</span>
+                  <span class="flex-1">Description</span>
+                  <span>Amount</span>
+                </div>
+                <For each={["01 Oct 2026", "02 Oct 2026", "03 Oct 2026", "04 Oct 2026"]}>
+                  {(d, i) => (
+                    <div
+                      class="flex gap-6 bg-white px-3 py-1 text-black"
+                      style={{ background: i() % 2 === 1 ? (normalizeColor(s.table_shading_color ?? "") ?? "#ffffff") : "#ffffff" }}
+                    >
+                      <span class="w-20">{d}</span>
+                      <span class="flex-1">CARD PURCHASE</span>
+                      <span class="font-mono">−{(120 + i() * 35).toFixed(2)}</span>
                     </div>
                   )}
                 </For>
-                <Show when={editable && unusedFigures().length > 0}>
-                  <label class="flex items-center gap-2">
-                    <Plus size={14} class="text-muted-foreground" />
-                    <select
-                      class={cn(fieldClass, "w-auto")}
-                      value=""
-                      onChange={(e) => {
-                        const key = e.currentTarget.value as SummaryKey;
-                        e.currentTarget.value = "";
-                        const info = figureInfo(key);
-                        if (info) setS("totals", "summary", (list) => [...list, { key, label: info.label }]);
-                      }}
-                      aria-label="Add a summary figure"
-                    >
-                      <option value="">Add a figure…</option>
-                      <For each={unusedFigures()}>{(c) => <option value={c.key}>{`${c.label}: ${c.hint}`}</option>}</For>
-                    </select>
-                  </label>
-                </Show>
               </div>
+            </Section>
 
-              <div class="flex flex-col gap-2 border-t border-border pt-3">
-                <h3 class="text-xs font-medium text-muted-foreground">In the table</h3>
+            <Section title="Table totals" hint="Totals rows in the transactions table, and what they're called. Labels can use variables.">
+              <div class="flex flex-col gap-2">
                 <div class="flex flex-wrap items-center gap-2">
                   <label class="flex w-56 shrink-0 items-center gap-2 text-sm">
                     <input
@@ -542,16 +821,14 @@ function Editor(props: { id: number; state: AccountState }) {
                   </label>
                   <p class="text-xs text-muted-foreground">The table's first row, with the opening balance, when the Balance column prints.</p>
                 </Show>
-                <Show when={isStandard()}>
-                  <div class="border-t border-border pt-3">
-                    <Check
-                      label="Totals by category"
-                      hint="A table of rows, money in, out and net for each category, before the transactions"
-                      value={s.show_summary}
-                      onChange={(v) => setS("show_summary", v)}
-                    />
-                  </div>
-                </Show>
+                <div class="border-t border-border pt-3">
+                  <Check
+                    label="Totals by category"
+                    hint="A table of rows, money in, out and net for each category, before the transactions"
+                    value={s.show_summary}
+                    onChange={(v) => setS("show_summary", v)}
+                  />
+                </div>
               </div>
             </Section>
 
@@ -559,36 +836,93 @@ function Editor(props: { id: number; state: AccountState }) {
               <label class="flex flex-col gap-1">
                 <span class="text-xs text-muted-foreground">Logo (an image in Documents)</span>
                 <Show when={canPick} fallback={<span class="text-sm">{logoName() ?? <span class="text-muted-foreground">None</span>}</span>}>
-                  <select
-                    class={fieldClass}
-                    value={s.logo_document_id ?? ""}
-                    onChange={(e) => setS("logo_document_id", e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+                  <PickOrUpload
+                    accept=".png,.jpg,.jpeg,.gif,.svg,.webp,image/png,image/jpeg,image/gif,image/svg+xml,image/webp"
+                    matches={IMAGE}
+                    kind="an image (PNG, JPEG, GIF, SVG or WebP)"
+                    maxMb={5}
+                    onUploaded={(doc) => useUploaded(doc, "logo_document_id")}
                   >
-                    <option value="">No logo</option>
-                    <For each={images() ?? []}>{(d) => <option value={d.id}>{place(d)}</option>}</For>
-                  </select>
+                    <select
+                      class={fieldClass}
+                      value={selectValue(s.logo_document_id ?? "", images())}
+                      onChange={(e) => setS("logo_document_id", e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+                    >
+                      <option value="">No logo</option>
+                      <For each={images() ?? []}>{(d) => <option value={d.id}>{place(d)}</option>}</For>
+                    </select>
+                  </PickOrUpload>
                   <Show when={docs.error}>
                     <span class="text-xs text-red-500">Couldn't list Documents.</span>
                   </Show>
                   <Show when={images()?.length === 0}>
-                    <span class="text-xs text-muted-foreground">No images in Documents yet: upload a PNG, JPEG or SVG there first.</span>
+                    <span class="text-xs text-muted-foreground">
+                      {can(org, "write-docs") ? "No images in Documents yet: upload one." : "No images in Documents yet: ask someone who can add documents to upload one."}
+                    </span>
                   </Show>
                 </Show>
               </label>
+              <Show when={s.logo_document_id !== null}>
+                {/* Not a <label>: the "Keep its proportions" checkbox below has its own. */}
+                <div class="flex flex-col gap-1">
+                  <span class="text-xs text-muted-foreground">Logo position</span>
+                  <select
+                    class={fieldClass}
+                    aria-label="Logo position"
+                    value={selectValue(s.logo_position, logoPositions())}
+                    disabled={!editable}
+                    onChange={(e) => setS("logo_position", e.currentTarget.value as TemplateSettings["logo_position"])}
+                  >
+                    <For each={logoPositions()}>{(p) => <option value={p.name}>{p.label}</option>}</For>
+                  </select>
+                  <Show
+                    when={s.logo_position === "stretch"}
+                    fallback={<span class="text-xs text-muted-foreground">It keeps its shape: the same height wherever it goes.</span>}
+                  >
+                    <label class="mt-1 flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        class="mt-0.5 h-4 w-4"
+                        checked={s.logo_keep_aspect}
+                        disabled={!editable}
+                        onChange={(e) => setS("logo_keep_aspect", e.currentTarget.checked)}
+                      />
+                      <span>
+                        Keep its proportions
+                        <span class="block text-xs text-muted-foreground">
+                          {s.logo_keep_aspect
+                            ? "Its height follows the page's width, so a squarer logo comes out tall."
+                            : "Off: it's stretched to the page's width at the usual logo height."}
+                        </span>
+                      </span>
+                    </label>
+                  </Show>
+                </div>
+              </Show>
 
               <label class="flex flex-col gap-1">
                 <span class="text-xs text-muted-foreground">Letterhead (a PDF in Documents, drawn behind the pages)</span>
                 <Show when={canPick} fallback={<span class="text-sm">{letterheadName() ?? <span class="text-muted-foreground">None</span>}</span>}>
-                  <select
-                    class={fieldClass}
-                    value={s.letterhead_document_id ?? ""}
-                    onChange={(e) => setS("letterhead_document_id", e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+                  <PickOrUpload
+                    accept=".pdf,application/pdf"
+                    matches={PDF}
+                    kind="a PDF"
+                    maxMb={10}
+                    onUploaded={(doc) => useUploaded(doc, "letterhead_document_id")}
                   >
-                    <option value="">No letterhead</option>
-                    <For each={pdfs() ?? []}>{(d) => <option value={d.id}>{place(d)}</option>}</For>
-                  </select>
+                    <select
+                      class={fieldClass}
+                      value={selectValue(s.letterhead_document_id ?? "", pdfs())}
+                      onChange={(e) => setS("letterhead_document_id", e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+                    >
+                      <option value="">No letterhead</option>
+                      <For each={pdfs() ?? []}>{(d) => <option value={d.id}>{place(d)}</option>}</For>
+                    </select>
+                  </PickOrUpload>
                   <Show when={pdfs()?.length === 0}>
-                    <span class="text-xs text-muted-foreground">No PDFs in Documents yet: upload your letterhead there first.</span>
+                    <span class="text-xs text-muted-foreground">
+                      {can(org, "write-docs") ? "No PDFs in Documents yet: upload your letterhead." : "No PDFs in Documents yet: ask someone who can add documents to upload it."}
+                    </span>
                   </Show>
                 </Show>
               </label>
@@ -625,72 +959,69 @@ function Editor(props: { id: number; state: AccountState }) {
             </Section>
 
             <Section title="Page and formats">
-              <div class="grid gap-4 sm:grid-cols-2">
+              <div class="grid gap-3 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_6rem]">
                 <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Paper</span>
+                  <span class="text-xs text-muted-foreground">Font</span>
                   <select
-                    class={fieldClass}
-                    value={s.paper}
+                    class={cn(fieldClass, "h-8")}
+                    value={selectValue(s.font, fonts())}
                     disabled={!editable}
-                    onChange={(e) => setS("paper", e.currentTarget.value as TemplateSettings["paper"])}
+                    title={fontAbout()}
+                    onChange={(e) => setS("font", e.currentTarget.value)}
                   >
-                    <option value="a4">A4</option>
-                    <option value="us-letter">US Letter</option>
+                    <For each={fonts()}>{(f) => <option value={f.name}>{f.name}</option>}</For>
                   </select>
                 </label>
                 <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Dates</span>
-                  <select
-                    class={fieldClass}
-                    value={s.date_style}
-                    disabled={!editable}
-                    onChange={(e) => setS("date_style", e.currentTarget.value as TemplateSettings["date_style"])}
-                  >
-                    <option value="short">4 Oct 2026</option>
-                    <option value="padded">04 Oct 2026</option>
-                  </select>
-                </label>
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Top margin (mm)</span>
+                  <span class="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                    Date format
+                    <Show when={dateExample()} fallback={<span class="text-red-500">A [ has no closing ]</span>}>
+                      {(example) => <span class="truncate text-foreground">{example()}</span>}
+                    </Show>
+                  </span>
                   <input
-                    type="number"
-                    min="5"
-                    max="150"
-                    step="1"
-                    class={fieldClass}
-                    value={s.margin_top_mm}
+                    class={cn(fieldClass, "h-8 font-mono")}
+                    value={s.date_format}
+                    maxLength={40}
+                    placeholder="e.g. DD MMM YYYY"
+                    spellcheck={false}
+                    title={dateHelp()}
                     disabled={!editable}
-                    onInput={(e) => setS("margin_top_mm", e.currentTarget.valueAsNumber)}
+                    onInput={(e) => setS("date_format", e.currentTarget.value)}
                   />
                 </label>
                 <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Bottom margin (mm, the footer sits in it)</span>
+                  <span class="text-xs text-muted-foreground">Currency</span>
                   <input
-                    type="number"
-                    min="5"
-                    max="150"
-                    step="1"
-                    class={fieldClass}
-                    value={s.margin_bottom_mm}
-                    disabled={!editable}
-                    onInput={(e) => setS("margin_bottom_mm", e.currentTarget.valueAsNumber)}
-                  />
-                </label>
-                <label class="flex flex-col gap-1">
-                  <span class="text-xs text-muted-foreground">Currency symbol (balances and totals)</span>
-                  <input
-                    class={fieldClass}
+                    class={cn(fieldClass, "h-8")}
                     value={s.currency_symbol}
                     maxLength={8}
                     placeholder="e.g. R"
+                    title="Printed before balances and totals"
                     disabled={!editable}
                     onInput={(e) => setS("currency_symbol", e.currentTarget.value)}
                   />
                 </label>
               </div>
-              <p class="text-xs text-muted-foreground">
-                Every statement also ends with "Prepared by {org.name} from imported bank data" and the date, and marks rows added by hand.
-              </p>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-sm">
+                <span class="text-xs text-muted-foreground">Margins (mm)</span>
+                <For each={MARGINS}>
+                  {(m) => (
+                    <label class="flex items-center gap-1.5" title={m.hint}>
+                      {m.label}
+                      <NumberInput
+                        value={s[m.key]}
+                        min={5}
+                        max={m.max}
+                        step={1}
+                        label={`${m.label} margin (mm)`}
+                        disabled={!editable}
+                        onChange={(v) => setS(m.key, v)}
+                      />
+                    </label>
+                  )}
+                </For>
+              </div>
             </Section>
           </div>
 
@@ -726,19 +1057,22 @@ function Editor(props: { id: number; state: AccountState }) {
   );
 }
 
-/** /portal/<org>/statements/templates/<id>. Viewing needs `read-statements`; changes `write-statements`. */
+/** /portal/<org>/banking/templates/<id>. Viewing needs `read-statements`; changes `write-statements`. */
 export function TemplateEditorPage() {
   const org = useOrg();
-  const params = useParams({ from: "/portal/$org/statements/templates/$template" });
+  const params = useParams({ from: "/portal/$org/banking/templates/$template" });
   return (
     <Allowed when={can(org, "read-statements")}>
-      <StatementsShell>
-        {(state) => (
-          <Show when={Number(params().template)} keyed>
-            {(id) => <Editor id={id} state={state} />}
-          </Show>
-        )}
-      </StatementsShell>
+      <EditorWithAccounts id={() => Number(params().template)} />
     </Allowed>
+  );
+}
+
+function EditorWithAccounts(props: { id: () => number }) {
+  const state = useStatementAccount();
+  return (
+    <Show when={props.id()} keyed>
+      {(id) => <Editor id={id} state={state} />}
+    </Show>
   );
 }
