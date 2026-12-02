@@ -11,8 +11,9 @@
 //!
 //! - the description is upper-cased, and a word the PDF leaves off is put back: `ib payment` is
 //!   `IB PAYMENT TO` paying out and `IB PAYMENT FROM` paying in (the CSVs seen so far always agree with the
-//!   amount's sign). Only descriptions in [`DESCRIPTIONS`] are known; any other is refused, since a word the
-//!   PDF dropped can't be known, and guessing wrong would save the transaction twice.
+//!   amount's sign). Those words are known only for descriptions in [`DESCRIPTIONS`]; any other description
+//!   is the PDF's, upper-cased. If the PDF left a word off one of those too, its row gets a different id from
+//!   the CSV's (uploading both would save it twice), and it needs adding to [`DESCRIPTIONS`].
 //! - the `##` / `#` fee marker is dropped (the CSV keeps it in its own column);
 //! - the row reads `<DESCRIPTION> <detail>`, as `sb_csv` builds it. Runs of spaces in the CSV's detail come out
 //!   as one space here; row ids treat them the same.
@@ -23,7 +24,7 @@
 //! Amounts are stored without thousands separators or `+` (`-20319.46`). The account number comes from the
 //! "Account number" line, without its spaces (`10197691372`, as the CSV states it).
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 
 use crate::statement::{Parsed, Transaction, to_iso_date};
 
@@ -184,7 +185,7 @@ pub fn kind(text: &str) -> Kind {
 }
 
 /// Lines of the page header and footer, repeated on every page.
-fn is_page_furniture(line: &str) -> bool {
+pub(crate) fn is_page_furniture(line: &str) -> bool {
     const STARTS: &[&str] = &[
         "Customer Care:",
         "Website:",
@@ -225,7 +226,7 @@ fn month(name: &str) -> Option<u32> {
 }
 
 /// `28 Sep 2026 rest…` -> (`2026-09-28`, `rest…`).
-fn row_start(line: &str) -> Option<(String, &str)> {
+pub(crate) fn row_start(line: &str) -> Option<(String, &str)> {
     let mut parts = line.splitn(4, ' ');
     let (d, m, y, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     if d.len() != 2 || !d.bytes().all(|b| b.is_ascii_digit()) || y.len() != 4 {
@@ -237,7 +238,7 @@ fn row_start(line: &str) -> Option<(String, &str)> {
 }
 
 /// An amount as the PDF writes it (`-20,319.46`, `+1,283.25`, `35,275.08`), in cents.
-fn cents(s: &str) -> Option<i64> {
+pub(crate) fn cents(s: &str) -> Option<i64> {
     let s = s.replace(',', "");
     let (negative, digits) = match s.strip_prefix('-') {
         Some(d) => (true, d),
@@ -255,41 +256,54 @@ fn cents(s: &str) -> Option<i64> {
 }
 
 /// A row's text ends with its amount (signed) and the balance after it: (body, amount, balance).
-fn split_amounts(text: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_amounts(text: &str) -> Option<(&str, &str, &str)> {
     let (rest, balance) = text.rsplit_once(' ')?;
     let (body, amount) = rest.rsplit_once(' ')?;
     (amount.starts_with(['+', '-']) && cents(amount).is_some() && cents(balance).is_some())
         .then_some((body, amount, balance))
 }
 
-/// The CSV's description and detail for a PDF row's body (`<detail> [##] - <description>`).
-fn rebuild(body: &str, out: bool) -> Result<String> {
-    // The description is the part after one of the " - "s that's a known one. Tried from the left, so the
-    // longest known description wins (`fee - debit order` over `debit order`).
-    let found = body.match_indices(" - ").find_map(|(at, _)| {
+/// The CSV's description and detail for a PDF row's body (`<detail> [##] - <description>`). Any description
+/// reads: a known one gets back the word the PDF left off, any other is the PDF's, upper-cased.
+pub(crate) fn rebuild(body: &str, out: bool) -> String {
+    // A known description is the part after one of the " - "s. Tried from the left, so the longest known
+    // description wins (`fee - debit order` over `debit order`).
+    let known = body.match_indices(" - ").find_map(|(at, _)| {
         let written = &body[at + 3..];
         DESCRIPTIONS
             .iter()
             .find(|(pdf, _, _)| *pdf == written)
-            .map(|d| (&body[..at], d))
+            .map(|&(pdf, paid_out, paid_in)| {
+                (
+                    &body[..at],
+                    pdf,
+                    if out { paid_out } else { paid_in }.to_string(),
+                )
+            })
     });
-    let Some((left, (pdf, paid_out, paid_in))) = found else {
-        let written = body.rsplit_once(" - ").map_or(body, |(_, d)| d);
-        bail!(
-            "the description {written:?} isn't one this app knows how to match with Standard Bank's CSV export \
-             (the PDF can leave words off it). Upload the CSV statement instead, or have this description added."
-        );
-    };
-    let description = if out { paid_out } else { paid_in };
+    // Otherwise the description is the lower-cased part: after the first " - " with no capitals after it.
+    let (left, pdf, description) = known.unwrap_or_else(|| {
+        match body
+            .match_indices(" - ")
+            .find(|(at, _)| !body[at + 3..].chars().any(char::is_uppercase))
+        {
+            Some((at, _)) => (&body[..at], &body[at + 3..], body[at + 3..].to_uppercase()),
+            // No lower-cased part: all of it is the description.
+            None => {
+                let all = body.trim_end_matches(['#', ' ']);
+                ("", all, all.to_uppercase())
+            }
+        }
+    });
     // The fee marker, which the CSV has in its own column.
     let detail = left.trim_end_matches(['#', ' ']).trim();
     // No detail: the PDF repeats the description instead.
-    let detail = if detail.eq_ignore_ascii_case(pdf) || detail == *description {
+    let detail = if detail.eq_ignore_ascii_case(pdf) || detail == description {
         ""
     } else {
         detail
     };
-    Ok(format!("{description} {detail}"))
+    format!("{description} {detail}")
 }
 
 /// The rows of a statement's text.
@@ -344,8 +358,7 @@ pub fn parse_text(text: &str) -> Result<Parsed> {
             );
         }
         balance = Some(after_cents);
-        let description =
-            rebuild(body, amount_cents < 0).with_context(|| format!("row {row} ({date})"))?;
+        let description = rebuild(body, amount_cents < 0);
         transactions.push(Transaction {
             id: 0,
             occurrence: 0,
@@ -365,7 +378,7 @@ pub fn parse_text(text: &str) -> Result<Parsed> {
     })
 }
 
-fn format_cents(c: i64) -> String {
+pub(crate) fn format_cents(c: i64) -> String {
     format!(
         "{}{}.{:02}",
         if c < 0 { "-" } else { "" },
@@ -465,13 +478,20 @@ PPB00067436 2026-01 The Standard Bank of South Africa Limited (Reg. No. 1962/000
     }
 
     #[test]
-    fn an_unknown_description_is_refused() {
-        let text = TEXT.replace("ib transfer", "telepathic transfer");
-        let err = format!("{:#}", parse_text(&text).unwrap_err());
-        assert!(
-            err.contains("telepathic transfer") && err.contains("row 5"),
-            "{err}"
+    fn any_description_reads() {
+        let text = TEXT.replace("ib transfer", "telepathic transfer").replace(
+            "MONTHLY MANAGEMENT FEE ## - monthly management\nfee",
+            "NEW FEE - XYZ ## - new fee - xyz",
         );
+        let p = parse_text(&text).unwrap();
+        let descriptions: Vec<&str> = p
+            .transactions
+            .iter()
+            .map(|t| t.description.as_str())
+            .collect();
+        assert_eq!(descriptions[3], "NEW FEE - XYZ ");
+        assert_eq!(descriptions[4], "TELEPATHIC TRANSFER FromMe");
+        assert_eq!(rebuild("NO DASHES ##", true), "NO DASHES ");
     }
 
     #[test]

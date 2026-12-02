@@ -1,6 +1,7 @@
 //! A bank statement, whatever its format: detect the format from the file's shape, parse it, then give every row
 //! its id (`id.rs`). Detection and parsing of CSVs follow n8n's "Determine Statement Type" -> "Parse ..." nodes;
-//! PDFs are told apart by their text: Standard Bank's (`sb_pdf`) by the layout version they state, FNB's
+//! PDFs are told apart by their text: Standard Bank's (`sb_pdf`) by the layout version they state (and home
+//! loans, `sb_home_loan_pdf`, by their product), FNB's
 //! (`fnb_pdf`) by their title and footer.
 
 use std::collections::{HashMap, HashSet};
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::hash::{self, DateFormat};
 use crate::id::{self, ID_LIMIT};
-use crate::{fnb_pdf, googlesheet_csv, sb_csv, sb_pdf, sb_pdf_csv};
+use crate::{fnb_pdf, googlesheet_csv, sb_csv, sb_home_loan_pdf, sb_pdf, sb_pdf_csv};
 
 /// A statement format this app can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,17 +27,21 @@ pub enum Format {
     GoogleSheetCsv,
     /// Standard Bank PDF "Transaction History Statement", layout version 2026-01 (`sb_pdf`).
     SbPdf2026_01,
+    /// Standard Bank PDF "Transaction History Statement" for a home loan, layout version 2026-01
+    /// (`sb_home_loan_pdf`).
+    SbHomeLoanPdf2026_01,
     /// FNB PDF "Transaction History" (`fnb_pdf`).
     FnbPdf,
 }
 
 impl Format {
     /// Every known format, in detection order.
-    pub const ALL: [Format; 5] = [
+    pub const ALL: [Format; 6] = [
         Format::SbCsv,
         Format::SbPdfCsv,
         Format::GoogleSheetCsv,
         Format::SbPdf2026_01,
+        Format::SbHomeLoanPdf2026_01,
         Format::FnbPdf,
     ];
 
@@ -47,13 +52,17 @@ impl Format {
             Format::SbPdfCsv => "sb_pdf_csv",
             Format::GoogleSheetCsv => "googlesheet_csv",
             Format::SbPdf2026_01 => "sb_pdf_2026_01",
+            Format::SbHomeLoanPdf2026_01 => "sb_home_loan_pdf_2026_01",
             Format::FnbPdf => "fnb_pdf",
         }
     }
 
     /// A PDF, rather than a CSV.
     pub fn is_pdf(self) -> bool {
-        matches!(self, Format::SbPdf2026_01 | Format::FnbPdf)
+        matches!(
+            self,
+            Format::SbPdf2026_01 | Format::SbHomeLoanPdf2026_01 | Format::FnbPdf
+        )
     }
 
     /// The format with this config name (e.g. `sb_csv`).
@@ -67,6 +76,9 @@ impl Format {
             Format::SbPdfCsv => "Standard Bank PDF, converted to CSV",
             Format::GoogleSheetCsv => "Google Sheet export (CSV)",
             Format::SbPdf2026_01 => "Standard Bank PDF statement (2026-01 layout)",
+            Format::SbHomeLoanPdf2026_01 => {
+                "Standard Bank home loan PDF statement (2026-01 layout)"
+            }
             Format::FnbPdf => "FNB PDF statement (Transaction History)",
         }
     }
@@ -78,6 +90,9 @@ impl Format {
             Format::SbPdfCsv => "header row starts \"description,amount,date\"",
             Format::GoogleSheetCsv => "header row has id, date, amount and description columns",
             Format::SbPdf2026_01 => "a PDF whose footer reads \"PPB00067436 2026-01\"",
+            Format::SbHomeLoanPdf2026_01 => {
+                "a PDF whose footer reads \"PPB00067436 2026-01\", for a home loan product"
+            }
             Format::FnbPdf => {
                 "an FNB PDF titled \"Transaction History\" with a \"Selected Account\""
             }
@@ -90,7 +105,7 @@ impl Format {
             Format::SbPdfCsv => sb_pdf_csv::matches(rows),
             Format::GoogleSheetCsv => googlesheet_csv::matches(rows),
             // Not a CSV.
-            Format::SbPdf2026_01 | Format::FnbPdf => false,
+            Format::SbPdf2026_01 | Format::SbHomeLoanPdf2026_01 | Format::FnbPdf => false,
         }
     }
 
@@ -99,7 +114,7 @@ impl Format {
             Format::SbCsv => sb_csv::parse(rows),
             Format::SbPdfCsv => sb_pdf_csv::parse(rows),
             Format::GoogleSheetCsv => googlesheet_csv::parse(rows),
-            Format::SbPdf2026_01 | Format::FnbPdf => {
+            Format::SbPdf2026_01 | Format::SbHomeLoanPdf2026_01 | Format::FnbPdf => {
                 unreachable!("a PDF format never matches CSV rows")
             }
         }
@@ -246,6 +261,12 @@ fn parse_pdf(pdf: &[u8]) -> Result<Statement> {
     if fnb_pdf::matches(&text) {
         return finish_pdf(Format::FnbPdf, fnb_pdf::parse_text(&text));
     }
+    if sb_home_loan_pdf::matches(&text) {
+        return finish_pdf(
+            Format::SbHomeLoanPdf2026_01,
+            sb_home_loan_pdf::parse_text(&text),
+        );
+    }
     let format = match sb_pdf::kind(&text) {
         sb_pdf::Kind::Current => Format::SbPdf2026_01,
         sb_pdf::Kind::OtherVersion(version) => bail!(
@@ -255,8 +276,9 @@ fn parse_pdf(pdf: &[u8]) -> Result<Statement> {
             sb_pdf::VERSION
         ),
         sb_pdf::Kind::Unknown => bail!(
-            "unrecognised PDF. The PDF statements this app reads are {} and {}.",
+            "unrecognised PDF. The PDF statements this app reads are {}, {} and {}.",
             Format::SbPdf2026_01,
+            Format::SbHomeLoanPdf2026_01,
             Format::FnbPdf
         ),
     };
