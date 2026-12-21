@@ -90,7 +90,7 @@ impl Permission {
                 "View saved bank statements and their transactions, and add them to your own Google Sheet."
             }
             Permission::WriteStatements => {
-                "Upload and delete bank statements, and edit the organisation's category rules and upload exclusions."
+                "Upload and delete bank statements, and edit the organisation's labels, label rules and upload exclusions."
             }
             Permission::DeleteStatementRows => {
                 "Delete single rows that came from a bank statement (rows added by hand only need write-statements)."

@@ -4,12 +4,11 @@ import type { ColumnDef } from "@tanstack/solid-table";
 import CalendarClock from "lucide-solid/icons/calendar-clock";
 import Check from "lucide-solid/icons/check";
 import ChevronUp from "lucide-solid/icons/chevron-up";
-import Hand from "lucide-solid/icons/hand";
 import Paperclip from "lucide-solid/icons/paperclip";
 import PencilLine from "lucide-solid/icons/pencil-line";
 import Printer from "lucide-solid/icons/printer";
 import Split from "lucide-solid/icons/split";
-import { DataGrid, distinct, type GridColumnMeta, type GridView, pickFilter, ToggleButton } from "~/components/DataGrid";
+import { DataGrid, distinctMany, type GridColumnMeta, type GridView, pickAnyFilter, pickFilter, ToggleButton } from "~/components/DataGrid";
 import { Menu, menuItemClass, useMenu } from "~/components/ui/menu";
 import { can } from "~/lib/orgs";
 import { toggledInWords } from "~/lib/quickFilters";
@@ -17,7 +16,8 @@ import {
   amountValue,
   dateBasis,
   queryTransactions,
-  fetchTypes,
+  createLabel,
+  fetchLabels,
   formatAmount,
   formatCents,
   formatDate,
@@ -25,11 +25,12 @@ import {
   isNegative,
   ledgerOrder,
   type OrgTransaction,
-  setRowType,
+  setRowLabels,
 } from "~/lib/statements";
-import { cn, selectValue, settled } from "~/lib/utils";
+import { cn, settled } from "~/lib/utils";
 import { Allowed } from "~/routes/portal/Layout";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
+import { LabelsCell } from "~/routes/portal/org/Labels";
 import { type PrintJob, PrintDialog } from "~/routes/portal/org/PrintDialog";
 import { QuickFilterMenu, useQuickFilters } from "~/routes/portal/org/QuickFilterMenu";
 import { amountFigures, chooseStat, formatFigure, type Stat, STATS, stat, statLabel, statValue } from "~/lib/amountStat";
@@ -151,12 +152,14 @@ const allColumns: (ColumnDef<OrgTransaction, any> | typeof BALANCE_SLOT)[] = [
     meta: { width: "w-24" } satisfies Meta,
   },
   {
-    id: "type",
-    accessorFn: (t) => t.type ?? "",
-    header: "Category",
-    cell: (c) => <TypeCell row={c.row.original} />,
-    filterFn: pickFilter,
-    meta: { width: "w-44", pick: { options: (rows) => distinct(rows, (r) => r.type), emptyLabel: "No category" } } satisfies Meta,
+    // A row has any number of labels: the filter shows rows with any ticked one.
+    id: "labels",
+    accessorFn: (t) => t.labels,
+    header: "Labels",
+    cell: (c) => <LabelsCellFor row={c.row.original} />,
+    filterFn: pickAnyFilter,
+    sortingFn: (a, b) => a.original.labels.join(", ").localeCompare(b.original.labels.join(", "), undefined, { sensitivity: "base" }),
+    meta: { width: "w-56", pick: { options: (rows) => distinctMany(rows, (r) => r.labels), emptyLabel: "No labels" } } satisfies Meta,
   },
   {
     accessorKey: "attachments",
@@ -185,71 +188,27 @@ const allColumns: (ColumnDef<OrgTransaction, any> | typeof BALANCE_SLOT)[] = [
   },
 ];
 
-/** What the Type cells need from the page: the types list and how to save a change. */
+/** What the Labels cells need from the page: the labels list and how to save a change. */
 type RowEditing = {
   canEdit: boolean;
-  types: () => string[];
-  setType: (rowId: number, type: string | null) => Promise<void>;
+  labels: () => string[];
+  setLabels: (rowId: number, labels: string[]) => Promise<void>;
+  /** Adds a name to the org's labels list. */
+  createLabel: (name: string) => Promise<void>;
 };
 const RowEditingContext = createContext<RowEditing>();
 
-/** A row's type: a dropdown of the org's types for editors, a label for everyone else. */
-function TypeCell(props: { row: OrgTransaction }) {
+/** A row's labels as pills; editors click to change them. */
+function LabelsCellFor(props: { row: OrgTransaction }) {
   const edit = useContext(RowEditingContext);
-  const [busy, setBusy] = createSignal(false);
-  const manual = () =>
-    props.row.type_manual && (
-      <span title="Set by hand: saving a statement won't change it" class="shrink-0 text-muted-foreground">
-        <Hand size={11} />
-      </span>
-    );
   return (
-    <Show
-      when={edit?.canEdit}
-      fallback={
-        <span class="inline-flex items-center gap-1">
-          <Show when={props.row.type} fallback={<span class="text-muted-foreground">—</span>}>
-            <span class="whitespace-nowrap rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-xs font-medium">
-              {props.row.type}
-            </span>
-          </Show>
-          {manual()}
-        </span>
-      }
-    >
-      <span class="inline-flex w-full items-center gap-1">
-        <select
-          value={selectValue(props.row.type ?? "", edit!.types())}
-          disabled={busy()}
-          onClick={(e) => e.stopPropagation()}
-          onChange={async (e) => {
-            const select = e.currentTarget;
-            setBusy(true);
-            try {
-              await edit!.setType(props.row.id, select.value || null);
-            } catch {
-              select.value = props.row.type ?? ""; // put it back; the page shows the error
-            } finally {
-              setBusy(false);
-            }
-          }}
-          aria-label="Category"
-          title={props.row.type_manual ? "Set by hand" : props.row.type ? "Set by a category rule" : "No category"}
-          class={cn(
-            "h-7 min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 text-xs hover:border-input focus:border-input focus:outline-none disabled:opacity-50",
-            props.row.type ? "font-medium" : "text-muted-foreground",
-          )}
-        >
-          <option value="">—</option>
-          {/* A name no longer on the list still shows, so the row reads right. */}
-          <Show when={props.row.type && !edit!.types().includes(props.row.type)}>
-            <option value={props.row.type!}>{props.row.type}</option>
-          </Show>
-          <For each={edit!.types()}>{(t) => <option value={t}>{t}</option>}</For>
-        </select>
-        {manual()}
-      </span>
-    </Show>
+    <LabelsCell
+      labels={props.row.labels}
+      canEdit={!!edit?.canEdit}
+      all={edit?.labels() ?? []}
+      save={(labels) => edit!.setLabels(props.row.id, labels)}
+      onCreate={edit?.createLabel}
+    />
   );
 }
 
@@ -384,7 +343,7 @@ function TransactionsView(props: { acct: AccountState }) {
   });
   const columns = createMemo(() => columnsFor(opening() !== null));
 
-  const [types, { refetch: refetchTypes }] = createResource(() => org.slug, fetchTypes);
+  const [labelList, { mutate: setLabelList, refetch: refetchLabels }] = createResource(() => org.slug, fetchLabels);
 
   // Oldest first (the server sends newest first): the grid's order when nothing is sorted, and
   // its tie-break when a sort leaves rows equal, so the Balance column reads top to bottom.
@@ -439,15 +398,24 @@ function TransactionsView(props: { acct: AccountState }) {
   const [editError, setEditError] = createSignal<string | null>(null);
   const editing: RowEditing = {
     canEdit: can(org, "write-statements"),
-    types: () => (settled(types) ?? []).map((t) => t.name),
-    setType: async (rowId, type) => {
+    labels: () => (settled(labelList) ?? []).map((l) => l.name),
+    setLabels: async (rowId, labels) => {
       setEditError(null);
       try {
-        const saved = await setRowType(org.slug, rowId, type);
-        patchRow(rowId, { type: saved.type, type_manual: saved.type_manual });
+        const saved = await setRowLabels(org.slug, rowId, labels);
+        patchRow(rowId, { labels: saved.labels });
       } catch (e) {
-        setEditError(e instanceof Error ? e.message : "Couldn't change the category.");
-        void refetchTypes(); // e.g. the type was renamed or deleted meanwhile
+        setEditError(e instanceof Error ? e.message : "Couldn't change the labels.");
+        void refetchLabels(); // e.g. a label was renamed or deleted meanwhile
+        throw e;
+      }
+    },
+    createLabel: async (name) => {
+      setEditError(null);
+      try {
+        setLabelList(await createLabel(org.slug, name));
+      } catch (e) {
+        setEditError(e instanceof Error ? e.message : "Couldn't add the label.");
         throw e;
       }
     },
@@ -489,9 +457,9 @@ function TransactionsView(props: { acct: AccountState }) {
                 columns={columns()}
                 initialSorting={[{ id: "date", desc: false }]}
                 search={(t, q) =>
-                  [t.description, t.type ?? "", formatCents(t.amount_cents), formatAmount(t.amount_cents).replace("−", "-"), t.month].some((v) => v.toLowerCase().includes(q))
+                  [t.description, t.labels.join(" "), formatCents(t.amount_cents), formatAmount(t.amount_cents).replace("−", "-"), t.month].some((v) => v.toLowerCase().includes(q))
                 }
-                searchPlaceholder="Search description, category, amount, month"
+                searchPlaceholder="Search description, labels, amount, month"
                 storageKey="statements-grid-columns"
                 defaultHidden={["currency", "txn_id", "updated_at"]}
                 noun={["row", "rows"]}
@@ -544,11 +512,10 @@ function TransactionsView(props: { acct: AccountState }) {
         {(id) => (
           <RowPanel
             rowId={id}
-            types={editing.types()}
-            setType={editing.setType}
-            onChanged={(c) =>
-              patchRow(c.id, { type: c.type, type_manual: c.type_manual, effective_date: c.effective_date, attachments: c.attachments })
-            }
+            labels={editing.labels()}
+            setLabels={editing.setLabels}
+            createLabel={editing.createLabel}
+            onChanged={(c) => patchRow(c.id, { labels: c.labels, effective_date: c.effective_date, attachments: c.attachments })}
             onRowsChanged={() => void refetch()}
             onOpenRow={openOne}
             onClose={() => setOpenRow(null)}
@@ -560,8 +527,8 @@ function TransactionsView(props: { acct: AccountState }) {
       <Show when={selectionOpen() && selection().length > 1}>
         <RowsPanel
           rows={selection()}
-          types={editing.types()}
-          setType={editing.setType}
+          labels={editing.labels()}
+          createLabel={editing.createLabel}
           onPatched={patchRow}
           onRowsChanged={() => void refetch()}
           onClose={() => setSelectionOpen(false)}

@@ -3,7 +3,7 @@
 // blocks look.
 //
 // From the top: the logo and title, the template's field blocks one under the other (e.g. the
-// account's details, then a summary of the balances), the totals by category (when asked for),
+// account's details, then a summary of the balances), the totals by label (when asked for),
 // then the rows in the template's columns.
 
 #let data = json("/data.json")
@@ -141,11 +141,11 @@
   pairs(b)
 }
 
-// ---- totals by category ----
+// ---- totals by label ----
 
 #if opt.summary and data.by_type.len() > 0 {
   v(10pt)
-  text(size: 11pt, weight: "semibold")[Totals by category]
+  text(size: 11pt, weight: "semibold")[Totals by label]
   v(2pt)
   table(
     columns: (1fr, auto, auto, auto, auto),
@@ -153,7 +153,7 @@
     inset: (x: 5pt, y: 3.5pt),
     align: (x, y) => if x == 0 { left } else { right },
     fill: (x, y) => if y > 0 and calc.even(y) { shade },
-    table.header(..([Category], [Rows], [Money in], [Money out], [Net]).map(h => text(weight: "semibold", h))),
+    table.header(..([Label], [Rows], [Money in], [Money out], [Net]).map(h => text(weight: "semibold", h))),
     table.hline(stroke: rule),
     ..data.by_type.map(t => (t.name, amt(str(t.count)), amt(t.money_in), amt(t.money_out), amt(t.net))).flatten(),
     table.hline(stroke: rule),
@@ -184,7 +184,7 @@
   if key == "date" { r.date }
   else if key == "effective_date" { if r.effective_date != none { r.effective_date } else { [] } }
   else if key == "description" { [#r.description#if r.hand_added [~\*]] }
-  else if key == "type" { if r.type != none { r.type } else { label[—] } }
+  else if key == "type" { if r.labels != none { r.labels } else { label[—] } }
   else if key == "amount" { amt(r.amount) }
   else if key == "debit" { maybe(r.debit) }
   else if key == "credit" { maybe(r.credit) }

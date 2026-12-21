@@ -4,7 +4,7 @@
 //! The template is Typst source. It reads the statement from `/data.json` (see [`StatementData`])
 //! and may use the assets passed with it (e.g. `/logo.png`). [`DEFAULT_TEMPLATE`] is the built-in
 //! one, laid out like a bank's: the title, the header fields, a summary of the balances under
-//! them, maybe totals by category, and every row.
+//! them, maybe totals by label, and every row.
 //!
 //! Text the template's author types (title, header fields, footer) can use `{name}` variables
 //! ([`vars`]); [`build`] fills them in, so templates only lay out ready-made strings. How each

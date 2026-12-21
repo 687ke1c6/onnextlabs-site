@@ -91,7 +91,7 @@ export function PrintDialog(props: { job: PrintJob | null; onClose: () => void }
     const s = settled(summary);
     if (!t?.columns.some((c) => c.key === "balance") || !s) return null;
     if (s.opening_cents === null) return "No running balance: the bank account has no starting balance.";
-    if (t.group_by_type) return "No running balance: this template groups rows by category.";
+    if (t.group_by_type) return "No running balance: this template groups rows by label.";
     if (!s.rows_complete) {
       const tip =
         basis() === "transaction"

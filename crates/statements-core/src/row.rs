@@ -1,5 +1,6 @@
 //! Shapes parsed transactions into sheet rows, matching the n8n "Enrich csv" output
-//! (`id, date, effective_date, month, amount, description, currency, type`).
+//! (`id, date, effective_date, month, amount, description, currency, labels`; older tabs, n8n's, call the
+//! last one `type`).
 
 use anyhow::{Result, ensure};
 
@@ -14,8 +15,9 @@ pub enum Column {
     Amount,
     Description,
     Currency,
-    /// Category. Left blank in the POC.
-    Type,
+    /// The row's labels, comma-separated (`labels::join`). Headed `labels`; `type`, n8n's name for it, is read as
+    /// this too.
+    Labels,
     /// Blank unless the row has one (n8n writes `null`; it's set by hand in the sheet).
     EffectiveDate,
 }
@@ -30,7 +32,7 @@ impl Column {
         Column::Amount,
         Column::Description,
         Column::Currency,
-        Column::Type,
+        Column::Labels,
     ];
 
     pub fn header(self) -> &'static str {
@@ -41,14 +43,17 @@ impl Column {
             Column::Amount => "amount",
             Column::Description => "description",
             Column::Currency => "currency",
-            Column::Type => "type",
+            Column::Labels => "labels",
             Column::EffectiveDate => "effective_date",
         }
     }
 
-    /// Matches a header cell by exact name, ignoring surrounding whitespace.
+    /// Matches a header cell by exact name, ignoring surrounding whitespace (`type` is [`Column::Labels`]).
     pub(crate) fn from_header(header: &str) -> Option<Column> {
         let header = header.trim();
+        if header == "type" {
+            return Some(Column::Labels);
+        }
         Self::DEFAULT_ORDER
             .into_iter()
             .find(|c| c.header() == header)
@@ -64,7 +69,7 @@ impl Column {
             Column::Amount => t.amount.clone(),
             Column::Description => t.description.clone(),
             Column::Currency => t.currency.clone(),
-            Column::Type => t.category.clone().unwrap_or_default(),
+            Column::Labels => crate::labels::join(&t.labels),
             Column::EffectiveDate => t.effective_date.clone().unwrap_or_default(),
         }
     }
@@ -220,7 +225,7 @@ mod tests {
             description: "OVERDRAFT SERVICE FEE ".into(),
             amount: "-57.5".into(),
             currency: "ZAR".into(),
-            category: None,
+            labels: Vec::new(),
             effective_date: None,
             hand_added: false,
         }
@@ -284,6 +289,7 @@ mod tests {
     #[test]
     fn default_layout_matches_prod_sheet_order() {
         let layout = Layout::default_headers();
+        // The prod sheet's order; its last column is headed `type`, which is read as `labels`.
         assert_eq!(
             layout.headers(),
             [
@@ -294,9 +300,14 @@ mod tests {
                 "amount",
                 "description",
                 "currency",
-                "type"
+                "labels"
             ]
         );
+        assert_eq!(Column::from_header(" type "), Some(Column::Labels));
+        assert_eq!(Column::from_header("labels"), Some(Column::Labels));
+        let mut t = tx();
+        t.labels = vec!["RENT".into(), "Utilities".into()];
+        assert_eq!(Column::Labels.value(&t), "RENT, Utilities");
         assert_eq!(
             layout.row(&tx()),
             [

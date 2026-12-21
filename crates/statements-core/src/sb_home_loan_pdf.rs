@@ -136,7 +136,7 @@ pub fn parse_text(text: &str) -> Result<Parsed> {
             description,
             amount: amount.trim_start_matches('+').replace(',', ""),
             currency: "ZAR".into(),
-            category: None,
+            labels: Vec::new(),
             effective_date: None,
             hand_added: false,
         });

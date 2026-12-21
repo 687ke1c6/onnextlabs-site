@@ -65,8 +65,9 @@ fn label(table: &str) -> &'static str {
         "statement_transactions" => "statement rows",
         "statement_upload_transactions" => "links between saved statements and rows",
         "statement_transaction_documents" => "documents attached to rows (the links only)",
-        "statement_types" => "statement types",
-        "statement_type_rules" => "category rules",
+        "statement_labels" => "statement labels",
+        "statement_transaction_labels" => "labels on rows (the links only)",
+        "statement_label_rules" => "label rules",
         "users" => "accounts",
         "sessions" => "sign-in sessions",
         "roles" => "roles",
@@ -299,7 +300,10 @@ mod tests {
         exec(&db, "INSERT INTO statement_transaction_documents (transaction_id, document_id) VALUES (1, 1)").await;
         exec(
             &db,
-            "INSERT INTO statement_types (org_id, name) VALUES (1, 'FEES')",
+            "INSERT INTO statement_labels (id, org_id, name) VALUES (1, 1, 'FEES')",
+        )
+        .await;
+        exec(&db, "INSERT INTO statement_transaction_labels (transaction_id, label_id) VALUES (1, 1), (2, 1)",
         )
         .await;
 
@@ -318,7 +322,11 @@ mod tests {
             count("statement_transaction_documents", OnDelete::Delete),
             Some(1)
         );
-        assert_eq!(count("statement_types", OnDelete::Delete), Some(1));
+        assert_eq!(count("statement_labels", OnDelete::Delete), Some(1));
+        assert_eq!(
+            count("statement_transaction_labels", OnDelete::Delete),
+            Some(2)
+        );
         assert_eq!(count("statement_accounts", OnDelete::Delete), Some(1));
         // The upload is deleted anyway, so it isn't also listed as "link cleared".
         assert_eq!(count("statement_uploads", OnDelete::Unlink), None);
@@ -352,7 +360,8 @@ mod tests {
             ("statement_transactions", 0),
             ("statement_upload_transactions", 0),
             ("statement_transaction_documents", 0),
-            ("statement_types", 0),
+            ("statement_labels", 0),
+            ("statement_transaction_labels", 0),
             ("org_members", 0),
             ("users", 1),
         ] {

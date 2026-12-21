@@ -1,13 +1,13 @@
 //! A Google Sheet of statement rows, downloaded as CSV: the tab n8n (and this app's "Send to Google Sheets")
-//! appends to, `id, date, effective_date, month, amount, description, currency, type` (`row.rs`). Not a bank's
+//! appends to, `id, date, effective_date, month, amount, description, currency, labels` (`row.rs`; `type` in older tabs). Not a bank's
 //! format, so the file doesn't state an account number.
 //!
 //! Rows get this app's ids like any statement's (`id.rs`); the sheet's own ids are only checked, in an
 //! [`IdCheck`]. Old sheets hold n8n ids, which were made unique by appending `_` to the description; those
 //! suffixes are removed (the occurrence count replaces them), so the rows match the bank's own statements.
 //!
-//! Values are kept as the sheet shows them, including amounts like `-1,798.00` and hand edits; `type` becomes the
-//! row's category and `effective_date` is kept. Columns are found by header name, so their order doesn't matter;
+//! Values are kept as the sheet shows them, including amounts like `-1,798.00` and hand edits; `labels` (or `type`)
+//! becomes the row's labels (comma-separated) and `effective_date` is kept. Columns are found by header name, so their order doesn't matter;
 //! other columns (`month`, `rate`, notes) are ignored.
 
 use std::collections::HashSet;
@@ -28,7 +28,7 @@ struct Columns {
     description: usize,
     effective_date: Option<usize>,
     currency: Option<usize>,
-    category: Option<usize>,
+    labels: Option<usize>,
 }
 
 impl Columns {
@@ -45,7 +45,7 @@ impl Columns {
             description: index(Column::Description)?,
             effective_date: index(Column::EffectiveDate),
             currency: index(Column::Currency),
-            category: index(Column::Type),
+            labels: index(Column::Labels),
         })
     }
 }
@@ -133,7 +133,9 @@ fn read_row(row: &csv::StringRecord, c: &Columns) -> Result<(Option<i64>, Transa
             amount: amount.to_string(),
             // Every format so far is ZAR; a hand-added row may leave it blank.
             currency: optional(c.currency).unwrap_or("ZAR").to_string(),
-            category: optional(c.category).map(str::to_string),
+            labels: optional(c.labels)
+                .map(crate::labels::split)
+                .unwrap_or_default(),
             effective_date,
             // No id: added to the sheet by hand (e.g. half of a split), not from a bank statement.
             hand_added: id.is_none(),
@@ -222,7 +224,7 @@ mod tests {
                     t.description.as_str(),
                     t.occurrence,
                     t.currency.as_str(),
-                    t.category.as_deref(),
+                    t.labels.first().map(String::as_str),
                 )
             })
             .collect();

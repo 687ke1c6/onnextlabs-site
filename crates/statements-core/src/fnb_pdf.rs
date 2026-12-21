@@ -242,7 +242,7 @@ pub fn parse_text(text: &str) -> Result<Parsed> {
             description,
             amount: format_cents(amount),
             currency: "ZAR".into(),
-            category: None,
+            labels: Vec::new(),
             effective_date: None,
             hand_added: false,
         });

@@ -10,7 +10,8 @@ export type Transaction = {
   amount_cents: number;
   description: string;
   currency: string;
-  type: string | null;
+  /** The row's labels, in name order (none: empty). */
+  labels: string[];
   /** YYYY-MM-DD: the date the row counts towards when it isn't `date` (set by hand, e.g. in a Google Sheet). */
   effective_date: string | null;
 };
@@ -35,8 +36,6 @@ export type IdCheck = {
 export type PreviewRow = Transaction & {
   /** Already stored for this org and account: saving updates it. */
   stored: boolean;
-  /** The type shown is hand-set (a stored hand-set type stays when saving). */
-  type_manual: boolean;
 };
 
 /** An account statements are uploaded into. */
@@ -101,15 +100,16 @@ export type Preview = {
   first_date: string | null;
   last_date: string | null;
   rows: number;
-  typed: number;
+  /** Rows that will have at least one label. */
+  labelled: number;
   new: number;
   existing: number;
   transactions: PreviewRow[];
   /** Lines the account's upload exclusions leave out: never saved. */
   excluded: ExcludedRow[];
   id_check: IdCheck | null;
-  /** Types the file gives that aren't on the list yet; saving adds them. */
-  new_types: string[];
+  /** Labels the file gives that aren't on the list yet; saving adds them. */
+  new_labels: string[];
   /** Where the copy of the file is saved in Documents... */
   documents_folder: string;
   /** ...unless this exact file is already there, in which case that document is used. */
@@ -144,9 +144,9 @@ export type StatementFormat = { id: string; name: string; pdf: boolean };
 
 export const fetchFormats = async () => json<StatementFormat[]>(await fetch("/api/statement-formats"), "Couldn't load the statement formats.");
 
-/** A type rule; it belongs to an account. */
+/** A label rule: rows it matches get its label (every matching rule adds its own). It belongs to an account. */
 export type Rule = {
-  type: string;
+  label: string;
   /** Matches when the description contains any of these, ignoring case. */
   contains: string[];
   min_amount: number | null;
@@ -156,10 +156,10 @@ export type Rule = {
 const base = (org: string) => `/api/orgs/${encodeURIComponent(org)}`;
 const accounts = (org: string) => `${base(org)}/statement-accounts`;
 
-function form(file: File, account: number, types?: Record<number, string | null>) {
+function form(file: File, account: number, labels?: Record<number, string[]>) {
   const body = new FormData();
   body.append("account", String(account));
-  if (types && Object.keys(types).length > 0) body.append("types", JSON.stringify(types));
+  if (labels && Object.keys(labels).length > 0) body.append("labels", JSON.stringify(labels));
   body.append("file", file);
   return body;
 }
@@ -172,12 +172,12 @@ export const previewStatement = async (org: string, file: File, account: number)
   );
 
 /**
- * Parses and saves it into the account; the file itself is kept in Documents. `types`: types
- * picked in the preview, by row id (null clears one); they're saved as hand-set.
+ * Parses and saves it into the account; the file itself is kept in Documents. `labels`: rows whose
+ * labels were changed in the preview, by row id: those rows get exactly these labels.
  */
-export const saveStatement = async (org: string, file: File, account: number, types?: Record<number, string | null>) =>
+export const saveStatement = async (org: string, file: File, account: number, labels?: Record<number, string[]>) =>
   json<UploadDetail>(
-    await fetch(`${base(org)}/statements`, { method: "POST", body: form(file, account, types) }),
+    await fetch(`${base(org)}/statements`, { method: "POST", body: form(file, account, labels) }),
     "Couldn't save the statement.",
   );
 
@@ -218,13 +218,13 @@ export const fetchUploadDeleteImpact = async (org: string, id: number) =>
 export const deleteUpload = async (org: string, id: number) =>
   json<void>(await send("DELETE", `${base(org)}/statements/${id}`), "Couldn't delete the statement.");
 
-// ---- type rules (per account) ----
+// ---- label rules (per account) ----
 
 export const fetchRules = async (org: string, account: number) =>
-  json<{ rules: Rule[] }>(await fetch(`${accounts(org)}/${account}/rules`), "Couldn't load the category rules.");
+  json<{ rules: Rule[] }>(await fetch(`${accounts(org)}/${account}/rules`), "Couldn't load the label rules.");
 
 export const saveRules = async (org: string, account: number, rules: Rule[]) =>
-  json<{ rules: Rule[] }>(await send("PUT", `${accounts(org)}/${account}/rules`, { rules }), "Couldn't save the category rules.");
+  json<{ rules: Rule[] }>(await send("PUT", `${accounts(org)}/${account}/rules`, { rules }), "Couldn't save the label rules.");
 
 // ---- upload exclusions (per account) ----
 
@@ -268,8 +268,8 @@ export const deleteExcludedMatches = async (org: string, account: number, rule: 
     "Couldn't delete the rows.",
   );
 
-/** A stored row whose type the saved rules would change. */
-export type TypeChange = {
+/** A stored row the saved rules would add labels to. */
+export type LabelChange = {
   /** The row's own id. */
   id: number;
   date: string;
@@ -277,28 +277,28 @@ export type TypeChange = {
   /** Money in positive, money out negative. */
   amount_cents: number;
   currency: string;
-  from: string | null;
-  to: string;
-  /** 0-based index of the rule that matches it first. */
-  rule: number;
+  /** Its labels now. */
+  labels: string[];
+  /** The labels the rules would add (ones it doesn't have). */
+  add: string[];
 };
 
 /**
- * The stored rows in the account the saved rules (or just rule `rule`, 0-based) would retype.
- * Hand-set types and rows no rule matches are left out, as when saving a statement.
+ * The stored rows in the account the saved rules (or just rule `rule`, 0-based) would add labels to,
+ * as saving a statement would. Rows that already have every label their rules give are left out.
  */
 export const previewApplyRules = async (org: string, account: number, rule: number | null) =>
-  json<{ changes: TypeChange[] }>(
+  json<{ changes: LabelChange[] }>(
     await send("POST", `${accounts(org)}/${account}/rules/apply/preview`, { rule }),
     "Couldn't work out which rows would change.",
   );
 
-/** Retype the accepted rows (only those the rules still give the type shown). */
-export const applyRules = async (org: string, account: number, rule: number | null, changes: TypeChange[]) =>
+/** Adds the accepted rows' labels (only those the rules still add). `updated`: rows that got one. */
+export const applyRules = async (org: string, account: number, rule: number | null, changes: LabelChange[]) =>
   json<{ updated: number }>(
     await send("POST", `${accounts(org)}/${account}/rules/apply`, {
       rule,
-      accepted: Object.fromEntries(changes.map((c) => [c.id, c.to])),
+      accepted: Object.fromEntries(changes.map((c) => [c.id, c.add])),
     }),
     "Couldn't apply the rules.",
   );
@@ -329,8 +329,6 @@ export type OrgTransaction = Transaction & {
   /** The row's own id (for editing); `txn_id` is the row id from the statement. */
   id: number;
   account_id: number;
-  /** The type was picked by hand: saving a statement won't change it. */
-  type_manual: boolean;
   /** A split row (added by hand): the original row's `txn_id`. */
   split_of: number | null;
   /** A statement row: how many rows its split has (0 = not split). */
@@ -385,31 +383,38 @@ export const fetchOrgTransactions = async (org: string, account: number) =>
 /** An amount in cents as rands (for sorting and arithmetic shown to people). */
 export const amountValue = (cents: number) => cents / 100;
 
-// ---- types ----
+// ---- labels ----
 
-/** A type on the org's list, with how many rows and rules use it. */
-export type TypeInfo = { id: number; name: string; rows: number; rules: number };
+/** A label on the org's list, with how many rows and rules use it. */
+export type LabelInfo = { id: number; name: string; rows: number; rules: number };
 
-const types = (org: string) => `${base(org)}/statement-types`;
+const labelsUrl = (org: string) => `${base(org)}/statement-labels`;
 
-export const fetchTypes = async (org: string) => json<TypeInfo[]>(await fetch(types(org)), "Couldn't load the categories.");
+export const fetchLabels = async (org: string) => json<LabelInfo[]>(await fetch(labelsUrl(org)), "Couldn't load the labels.");
 
-export const createType = async (org: string, name: string) =>
-  json<TypeInfo[]>(await send("POST", types(org), { name }), "Couldn't add the category.");
+export const createLabel = async (org: string, name: string) =>
+  json<LabelInfo[]>(await send("POST", labelsUrl(org), { name }), "Couldn't add the label.");
 
-/** Renames it on every row and rule too. */
-export const renameType = async (org: string, id: number, name: string) =>
-  json<TypeInfo[]>(await send("PATCH", `${types(org)}/${id}`, { name }), "Couldn't rename the category.");
+/** Renames it on every row, rule and quick filter too. */
+export const renameLabel = async (org: string, id: number, name: string) =>
+  json<LabelInfo[]>(await send("PATCH", `${labelsUrl(org)}/${id}`, { name }), "Couldn't rename the label.");
 
-/** Refused while a row or rule uses it. */
-export const deleteType = async (org: string, id: number) =>
-  json<TypeInfo[]>(await send("DELETE", `${types(org)}/${id}`), "Couldn't delete the category.");
+/** Refused while a row, rule or quick filter uses it. */
+export const deleteLabel = async (org: string, id: number) =>
+  json<LabelInfo[]>(await send("DELETE", `${labelsUrl(org)}/${id}`), "Couldn't delete the label.");
 
-/** Sets a row's type by hand (or clears it with null, so saved statements can type it again). */
-export const setRowType = async (org: string, row: number, type: string | null) =>
-  json<{ type: string | null; type_manual: boolean }>(
-    await send("PATCH", `${base(org)}/statement-transactions/${row}`, { type }),
-    "Couldn't change the category.",
+/** Sets a row's labels (names on the list; empty: none). Returns them as stored, in name order. */
+export const setRowLabels = async (org: string, row: number, labels: string[]) =>
+  json<{ labels: string[] }>(
+    await send("PATCH", `${base(org)}/statement-transactions/${row}`, { labels }),
+    "Couldn't change the labels.",
+  );
+
+/** Adds labels to many rows and takes labels off them at once. Returns each row's labels after. */
+export const changeRowsLabels = async (org: string, rows: number[], change: { add?: string[]; remove?: string[] }) =>
+  json<{ rows: Record<number, string[]> }>(
+    await send("POST", `${base(org)}/statement-transactions/labels`, { rows, add: change.add ?? [], remove: change.remove ?? [] }),
+    "Couldn't change the labels.",
   );
 
 
@@ -426,7 +431,7 @@ export type SplitRow = {
   /** Money in positive, money out negative. */
   amount_cents: number;
   currency: string;
-  type: string | null;
+  labels: string[];
 };
 
 /** A split row as sent when saving a split: `id` for an existing one (kept, with its documents). */
@@ -436,7 +441,7 @@ export type SplitRowInput = {
   effective_date: string | null;
   description: string;
   amount: string;
-  type: string | null;
+  labels: string[];
 };
 
 export type RowDetail = OrgTransaction & {
@@ -556,6 +561,7 @@ export type FieldBlock = BlockStyle & {
   fields: BlockField[];
 };
 
+/** `type` is the labels column (its stored name). */
 export type ColumnKey = "date" | "effective_date" | "description" | "type" | "amount" | "debit" | "credit" | "balance";
 
 /** A column of a template's transaction table: what it shows, and its heading. */
@@ -569,7 +575,7 @@ export type TotalsOptions = {
   /** A totals row at the end of the table. */
   table_row: boolean;
   table_row_label: string;
-  /** A subtotal after each type, when grouped by type. */
+  /** A subtotal after each label's rows, when grouped by label. */
   subtotals: boolean;
   subtotal_label: string;
   /** The table's first row when a running balance prints. */
@@ -607,8 +613,9 @@ export type TemplateSettings = {
   /** The transaction table's columns, in order, with their headings. */
   columns: Column[];
   totals: TotalsOptions;
-  /** The totals by category table. */
+  /** The totals by label table. */
   show_summary: boolean;
+  /** Group the rows by label (a row with several labels prints under each). */
   group_by_type: boolean;
   /** How dates print, e.g. `DD MMM YYYY` (see `formatDatePattern`). */
   date_format: string;
@@ -660,7 +667,7 @@ export type TemplateList = {
   style_properties: Choice[];
   /** The variables of a Markdown template's own `::: transactions` table (`row.*`, `group.*`). */
   transactions_variables: Choice[];
-  /** The variables of a Markdown template's own `::: summary` table (`category.*`). */
+  /** The variables of a Markdown template's own `::: summary` table (`label.*`). */
   summary_variables: Choice[];
   /** What `::: transactions` and `::: summary` alone print, as a table to write out and change. */
   transactions_table: string;

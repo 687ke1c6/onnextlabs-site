@@ -1,13 +1,13 @@
 import { For, Show } from "solid-js";
 import { Link } from "@tanstack/solid-router";
-import Hand from "lucide-solid/icons/hand";
 import { formatAmount, formatDate, isNegative, type Transaction } from "~/lib/statements";
-import { cn, selectValue } from "~/lib/utils";
+import { cn } from "~/lib/utils";
+import { LabelPicker, LabelPills } from "~/routes/portal/org/Labels";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
 
 const TAB = "rounded-md px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-/** Statement | Summary | Uploads | Category rules, under the page header. (Quick filters open from a grid's "⋯" menu.) */
+/** Statement | Summary | Uploads | Label rules, under the page header. (Quick filters open from a grid's "⋯" menu.) */
 export function StatementsTabs() {
   const org = useOrg();
   return (
@@ -47,7 +47,7 @@ export function StatementsTabs() {
         activeProps={{ class: "bg-secondary text-foreground" }}
         inactiveProps={{ class: "text-muted-foreground hover:bg-accent hover:text-accent-foreground" }}
       >
-        Category rules
+        Label rules
       </Link>
     </nav>
   );
@@ -55,13 +55,16 @@ export function StatementsTabs() {
 
 /**
  * Rows of a statement, in file order. `stored` (preview only) marks rows already saved. With
- * `onType`, each Type cell is a dropdown of `types` (e.g. to pick types before saving).
+ * `onLabels`, each Labels cell is a picker over `labels` (e.g. to choose labels before saving).
  */
 export function TransactionsTable(props: {
-  rows: (Transaction & { stored?: boolean; type_manual?: boolean })[];
+  rows: (Transaction & { stored?: boolean })[];
   showStored?: boolean;
-  types?: string[];
-  onType?: (row: Transaction, type: string | null) => void;
+  /** The org's labels list, for the pickers. */
+  labels?: string[];
+  onLabels?: (row: Transaction, labels: string[]) => void;
+  /** Adds a name to the org's labels list from a picker. */
+  onCreateLabel?: (name: string) => Promise<void>;
 }) {
   return (
     <div class="overflow-x-auto rounded-xl border border-border">
@@ -71,7 +74,7 @@ export function TransactionsTable(props: {
             <th class="w-32 px-4 py-2.5 font-medium">Date</th>
             <th class="px-4 py-2.5 font-medium">Description</th>
             <th class="w-32 px-4 py-2.5 text-right font-medium">Amount</th>
-            <th class="w-48 px-4 py-2.5 font-medium">Category</th>
+            <th class="w-64 px-4 py-2.5 font-medium">Labels</th>
             <Show when={props.showStored}>
               <th class="w-28 px-4 py-2.5 font-medium">
                 <span class="sr-only">Status</span>
@@ -95,37 +98,15 @@ export function TransactionsTable(props: {
                   {formatAmount(t.amount_cents)} <span class="text-xs text-muted-foreground">{t.currency}</span>
                 </td>
                 <td class="px-4 py-2">
-                  <span class="inline-flex w-full items-center gap-1">
-                    <Show
-                      when={props.onType}
-                      fallback={
-                        <Show when={t.type} fallback={<span class="text-muted-foreground">—</span>}>
-                          <span class="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-xs font-medium">{t.type}</span>
-                        </Show>
-                      }
-                    >
-                      <select
-                        value={selectValue(t.type ?? "", props.types)}
-                        onChange={(e) => props.onType!(t, e.currentTarget.value || null)}
-                        aria-label="Category"
-                        class={cn(
-                          "h-7 min-w-0 flex-1 rounded border border-input bg-background px-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          t.type ? "font-medium" : "text-muted-foreground",
-                        )}
-                      >
-                        <option value="">—</option>
-                        <Show when={t.type && !(props.types ?? []).includes(t.type)}>
-                          <option value={t.type!}>{t.type}</option>
-                        </Show>
-                        <For each={props.types ?? []}>{(name) => <option value={name}>{name}</option>}</For>
-                      </select>
-                    </Show>
-                    <Show when={t.type_manual}>
-                      <span title="Set by hand: saving a statement won't change it" class="shrink-0 text-muted-foreground">
-                        <Hand size={11} />
-                      </span>
-                    </Show>
-                  </span>
+                  <Show when={props.onLabels} fallback={<LabelPills labels={t.labels} wrap />}>
+                    <LabelPicker
+                      all={props.labels ?? []}
+                      value={t.labels}
+                      onChange={(labels) => props.onLabels!(t, labels)}
+                      onCreate={props.onCreateLabel}
+                      placeholder="—"
+                    />
+                  </Show>
                 </td>
                 <Show when={props.showStored}>
                   <td class="px-4 py-2 text-xs text-muted-foreground">{t.stored ? "Already saved" : "New"}</td>

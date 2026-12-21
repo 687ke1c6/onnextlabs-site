@@ -1,6 +1,6 @@
 //! Markdown templates: the whole statement written as Markdown, with `{name}` variables
 //! ([`crate::vars`]), named styles (written as CSS: [`crate::stylesheet`]), and `:::` blocks for
-//! what the app works out (the transaction table, totals by category, the logo) and for layout
+//! what the app works out (the transaction table, totals by label, the logo) and for layout
 //! Markdown hasn't got (columns, boxes, the page footer).
 //!
 //! The text is parsed here into a tree of [`Block`]s and [`Inline`]s that `markdown.typ` lays out.
@@ -90,7 +90,7 @@ pub const BLOCKS: [(&str, &str); 9] = [
     ),
     (
         "::: summary",
-        "Totals by category. Alone, the built-in table; followed by a table of your own and :::, that table, its {category.…} row repeated for each category",
+        "Totals by label. Alone, the built-in table; followed by a table of your own and :::, that table, its {label.…} row repeated for each label",
     ),
     (
         "::: logo right",
@@ -182,7 +182,7 @@ pub enum Block {
 pub struct GridColumn {
     /// `left`, `center`, `right` or `none`.
     pub align: &'static str,
-    /// It takes the width the others leave (the description's, or the category's).
+    /// It takes the width the others leave (the description's, or the label's).
     pub fill: bool,
 }
 
@@ -256,11 +256,11 @@ pub struct Ledger {
     /// Each transaction's `row.*` variables, in order (`row.balance` set when
     /// `running_balance`).
     pub rows: Vec<VarList>,
-    /// By category, in order of first appearance: its `group.*` variables, and its transactions'
+    /// By label, in order of first appearance: its `group.*` variables, and its transactions'
     /// `row.*` (without `row.balance`).
     pub groups: Vec<(VarList, Vec<VarList>)>,
-    /// Each category's `category.*` variables, in the same order.
-    pub categories: Vec<VarList>,
+    /// Each label's `label.*` variables, in the same order.
+    pub labels: Vec<VarList>,
     /// A running balance can print (when the table isn't grouped).
     pub running_balance: bool,
     /// Some transactions were added by hand.
@@ -279,7 +279,7 @@ impl Ledger {
         Ledger {
             rows: vec![row.clone()],
             groups: vec![(x(&vars::GROUP_VARIABLES), vec![row])],
-            categories: vec![x(&vars::CATEGORY_VARIABLES)],
+            labels: vec![x(&vars::LABEL_VARIABLES)],
             running_balance: true,
             hand_added: false,
             figures: [
@@ -306,11 +306,11 @@ pub const TRANSACTIONS_TABLE: &str = "\
 | Totals | | {total.out} | {total.in} | {balance.closing} |
 ";
 
-/// What `::: summary` alone prints: totals by category.
+/// What `::: summary` alone prints: totals by label.
 pub const SUMMARY_TABLE: &str = "\
-| Category | Rows | Money in | Money out | Net |
+| Label | Rows | Money in | Money out | Net |
 |----------|-----:|---------:|----------:|----:|
-| {category.name} | {category.count} | {category.in} | {category.out} | {category.net} |
+| {label.name} | {label.count} | {label.in} | {label.out} | {label.net} |
 | Total | {count} | {total.in} | {total.out} | {total.net} |
 ";
 
@@ -1004,9 +1004,9 @@ impl Ctx<'_> {
     /// A `::: transactions` or `::: summary` table (`kind`): `text`, from line `first`, holding
     /// one table, its rows repeated and filled in from the ledger.
     ///
-    /// The row with the repeating variables (`{row.…}`, or `{category.…}` in a summary) prints
-    /// once for each transaction (or category). In a transactions table, rows with `{group.…}`
-    /// just above and below it group the transactions by category: they print at the start and
+    /// The row with the repeating variables (`{row.…}`, or `{label.…}` in a summary) prints
+    /// once for each transaction (or label). In a transactions table, rows with `{group.…}`
+    /// just above and below it group the transactions by label: they print at the start and
     /// end of each. The other rows print once, above or below them all.
     fn grid(
         &self,
@@ -1018,7 +1018,7 @@ impl Ctx<'_> {
     ) -> Result<Block> {
         let (repeat, group, each) = match kind {
             "transactions" => ("row.", Some("group."), "transaction"),
-            _ => ("category.", None, "category"),
+            _ => ("label.", None, "label"),
         };
         let parser = Parser::new_ext(
             text,
@@ -1083,7 +1083,7 @@ impl Ctx<'_> {
         let foreign: &[&str] = if kind == "summary" {
             &["row.", "group."]
         } else {
-            &["category."]
+            &["label."]
         };
         for (i, n) in names.iter().enumerate() {
             if let Some(name) = n
@@ -1095,7 +1095,7 @@ impl Ctx<'_> {
                     row_lines[i],
                     if kind == "summary" {
                         format!(
-                            "{{{name}}} goes in a ::: transactions table; a summary's row that repeats uses {{category.…}}"
+                            "{{{name}}} goes in a ::: transactions table; a summary's row that repeats uses {{label.…}}"
                         )
                     } else {
                         format!(
@@ -1118,7 +1118,7 @@ impl Ctx<'_> {
                         if kind == "transactions" {
                             "row.date"
                         } else {
-                            "category.name"
+                            "label.name"
                         }
                     ),
                 );
@@ -1176,7 +1176,7 @@ impl Ctx<'_> {
             .collect();
         let fills = |cell: &[String]| {
             cell.iter()
-                .any(|n| n == "row.description" || n == "category.name")
+                .any(|n| n == "row.description" || n == "label.name")
         };
         let columns: Vec<GridColumn> = (0..width)
             .filter(|&x| keep[x])
@@ -1275,7 +1275,7 @@ impl Ctx<'_> {
         };
         once(Role::Opening, &mut out)?;
         if kind == "summary" {
-            repeated(&self.ledger.categories, &base, &mut out)?;
+            repeated(&self.ledger.labels, &base, &mut out)?;
         } else if grouped {
             for (group_vars, each) in &self.ledger.groups {
                 let vars = with(&base, group_vars);
@@ -1406,9 +1406,9 @@ impl Ctx<'_> {
                                         "{{{name}}} goes only in a table of your own after ::: transactions: {{row.…}} in the row that repeats for each transaction, {{group.…}} in the rows just above and below it"
                                     )
                                 }
-                                vars::FillError::Unknown(name) if name.starts_with("category.") => {
+                                vars::FillError::Unknown(name) if name.starts_with("label.") => {
                                     format!(
-                                        "{{{name}}} goes only in the row that repeats for each category, in a table of your own after ::: summary"
+                                        "{{{name}}} goes only in the row that repeats for each label, in a table of your own after ::: summary"
                                     )
                                 }
                                 e => e.to_string(),
@@ -1495,11 +1495,11 @@ fn with<'a>(vars: &HashMap<&'a str, String>, more: &VarList) -> HashMap<&'a str,
 enum Role {
     /// Above it all, once.
     Opening,
-    /// At the start of each category.
+    /// At the start of each label.
     Group,
-    /// For each transaction (or category).
+    /// For each transaction (or label).
     Repeat,
-    /// At the end of each category.
+    /// At the end of each label.
     Subtotal,
     /// Below it all, once.
     Total,
@@ -2088,7 +2088,7 @@ mod tests {
             ("row.date", date.into()),
             ("row.effective_date", String::new()),
             ("row.description", desc.into()),
-            ("row.category", cat.into()),
+            ("row.labels", cat.into()),
             ("row.amount", cents.to_string()),
             (
                 "row.debit",
@@ -2147,7 +2147,7 @@ mod tests {
                 ),
                 (sums("group", "Food", 1), vec![unbalanced(food)]),
             ],
-            categories: vec![sums("category", "Rent", 2), sums("category", "Food", 1)],
+            labels: vec![sums("label", "Rent", 2), sums("label", "Food", 1)],
             running_balance: running,
             hand_added: false,
             figures: vec![
@@ -2245,7 +2245,7 @@ mod tests {
     }
 
     #[test]
-    fn group_rows_group_by_category_and_rows_take_turns_with_styles() {
+    fn group_rows_group_by_label_and_rows_take_turns_with_styles() {
         let text = "::: transactions\n\
             | Date | What | Amount | Balance | {.accent}\n\
             |---|---|--:|--:|\n\
@@ -2288,13 +2288,14 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_repeats_for_each_category() {
+    fn the_summary_repeats_for_each_label() {
         let (_, _, rows) = grid("::: summary", &ledger(true));
         let p = printed(&rows);
         assert_eq!(p.len(), 3);
         assert_eq!(p[0].1, ["Rent", "2", "10", "5", "5"]);
         assert_eq!(p[2].1, ["Total", "3", "50.00", "600.00", "−550.00"]);
-        let own = "::: summary\n| Category | Net |\n|---|--:|\n| {category.name} | {category.net} | {.muted}\n:::";
+        let own =
+            "::: summary\n| Label | Net |\n|---|--:|\n| {label.name} | {label.net} | {.muted}\n:::";
         let (columns, _, rows) = grid(own, &ledger(true));
         assert!(columns[0].fill);
         assert_eq!(
@@ -2363,7 +2364,7 @@ mod tests {
         assert!(e.line == 4 && e.message.contains("take turns"), "{e}");
         let e = message(&t("| {row.date} | | {.nope}\n"));
         assert!(e.message.contains("no style nope"), "{e}");
-        let e = message(&t("| {row.date} | {category.name} |\n"));
+        let e = message(&t("| {row.date} | {label.name} |\n"));
         assert!(e.message.contains("::: summary"), "{e}");
         let e = message("::: summary\n| A |\n|---|\n| {row.date} |\n:::");
         assert!(e.message.contains("::: transactions"), "{e}");

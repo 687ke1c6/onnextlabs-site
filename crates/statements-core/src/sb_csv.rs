@@ -48,7 +48,7 @@ pub fn parse(rows: &[csv::StringRecord]) -> Result<Parsed> {
             description,
             amount: amount.to_string(),
             currency: "ZAR".into(),
-            category: None,
+            labels: Vec::new(),
             effective_date: None,
             hand_added: false,
         });

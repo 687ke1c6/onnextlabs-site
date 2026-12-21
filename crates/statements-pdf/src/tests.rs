@@ -1,11 +1,11 @@
 use super::*;
 
-fn line(date: &str, description: &str, category: Option<&str>, cents: i64) -> Line {
+fn line(date: &str, description: &str, label: Option<&str>, cents: i64) -> Line {
     Line {
         date: date.into(),
         effective_date: None,
         description: description.into(),
-        category: category.map(Into::into),
+        labels: label.map(|l| vec![l.into()]).unwrap_or_default(),
         cents,
         hand_added: false,
     }
@@ -27,10 +27,10 @@ fn plain_fields() -> Vec<Field> {
     .collect()
 }
 
-/// Columns with the signed amount and the category.
+/// Columns with the signed amount and the labels.
 fn plain_columns() -> Vec<Column> {
     use ColumnKey::*;
-    [Date, EffectiveDate, Description, Type, Amount]
+    [Date, EffectiveDate, Description, Labels, Amount]
         .into_iter()
         .map(|key| Column {
             key,
@@ -185,12 +185,30 @@ fn totals_and_groups() {
             "RENT",
             "UTILITIES",
             "FEES",
-            "No category",
-            "EXP"
+            "EXP",
+            "No label"
         ]
     );
     assert_eq!(d.groups.len(), 6);
     assert_eq!(d.groups[1].subtotal.as_ref().unwrap().net, "33,273.84");
+
+    // A row with two labels counts, and prints, under each; the grand total counts it once.
+    let mut two = lines();
+    two[0].labels = vec!["BOND REPAYMENT".into(), "Home".into()];
+    let d = build(header(true), &two);
+    assert_eq!(d.totals.count, 126);
+    let home = d.by_type.iter().find(|t| t.name == "Home").unwrap();
+    let bond = d
+        .by_type
+        .iter()
+        .find(|t| t.name == "BOND REPAYMENT")
+        .unwrap();
+    assert_eq!((home.count, home.net.as_str()), (1, bond.net.as_str()));
+    assert_eq!(d.groups.iter().map(|g| g.rows.len()).sum::<usize>(), 127);
+    assert_eq!(
+        d.groups[0].rows[0].labels.as_deref(),
+        Some("BOND REPAYMENT, Home")
+    );
     let p = d.period.unwrap();
     // By transaction date, not the effective date (29 Feb).
     assert_eq!(

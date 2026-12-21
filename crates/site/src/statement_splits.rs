@@ -1,6 +1,6 @@
 //! Splits, deleting rows added by hand, and a row's effective date.
 //!
-//! A split moves part of a row's amount to another type or date (e.g. the utilities share of a rent
+//! A split moves part of a row's amount to other labels or another date (e.g. the utilities share of a rent
 //! payment) by adding rows by hand: ordinary rows in `statement_transactions`, with `split_of` set
 //! to the original row's `txn_id`. They sort, filter and total like any other row. A split's rows
 //! add up to zero, so the account's balance never changes; the original row is never touched.
@@ -42,8 +42,9 @@ use crate::{
     auth::CurrentUser,
     params,
     rbac::{self, Permission},
+    statement_labels,
     statement_rows::{self, RowDetail},
-    statement_types, AppState,
+    AppState,
 };
 
 /// More than this many rows in one split is almost certainly a mistake.
@@ -71,9 +72,9 @@ pub struct SplitRowInput {
     pub effective_date: Option<String>,
     pub description: String,
     pub amount: String,
-    /// A type on the list, or null / "" for none.
-    #[serde(rename = "type")]
-    pub category: Option<String>,
+    /// Labels on the list (none: empty or absent).
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +129,7 @@ struct CheckedRow {
     effective_date: Option<String>,
     description: String,
     amount_cents: i64,
-    category: Option<String>,
+    labels: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -188,25 +189,25 @@ async fn save_split(
         );
     }
     for r in rows {
-        let type_manual = r.category.is_some();
-        match r.id {
-            Some(id) => batch.push(
-                "UPDATE statement_transactions
-                 SET date = ?, effective_date = ?, description = ?, amount_cents = ?, type = ?,
-                     type_manual = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE id = ? AND account_id = ? AND split_of = ?",
-                params![
-                    r.date,
-                    r.effective_date,
-                    r.description,
-                    r.amount_cents,
-                    r.category,
-                    type_manual,
-                    id,
-                    parent.account_id,
-                    parent.txn_id,
-                ],
-            ),
+        let txn_id = match r.id {
+            Some(id) => {
+                batch.push(
+                    "UPDATE statement_transactions
+                     SET date = ?, effective_date = ?, description = ?, amount_cents = ?,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE id = ? AND account_id = ? AND split_of = ?",
+                    params![
+                        r.date,
+                        r.effective_date,
+                        r.description,
+                        r.amount_cents,
+                        id,
+                        parent.account_id,
+                        parent.txn_id,
+                    ],
+                );
+                existing[&id]
+            }
             None => {
                 let txn_id = loop {
                     let candidate = split_row_id(parent.txn_id, next);
@@ -217,9 +218,9 @@ async fn save_split(
                 };
                 batch.push(
                     "INSERT INTO statement_transactions
-                         (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
-                          type_manual, effective_date, occurrence, split_of, hand_added)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)",
+                         (org_id, account_id, txn_id, date, amount_cents, description, currency,
+                          effective_date, occurrence, split_of, hand_added)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)",
                     params![
                         org_id,
                         parent.account_id,
@@ -228,20 +229,37 @@ async fn save_split(
                         r.amount_cents,
                         r.description,
                         parent.currency.clone(),
-                        r.category,
-                        type_manual,
                         r.effective_date,
                         parent.txn_id,
                     ],
-                )
+                );
+                txn_id
             }
         };
+        // The row's labels: exactly the ones sent.
+        batch.push(
+            "DELETE FROM statement_transaction_labels WHERE transaction_id =
+                 (SELECT id FROM statement_transactions WHERE account_id = ? AND txn_id = ?)",
+            params![parent.account_id, txn_id],
+        );
+        batch.push(
+            "INSERT OR IGNORE INTO statement_transaction_labels (transaction_id, label_id)
+             SELECT t.id, l.id FROM statement_transactions t
+             JOIN statement_labels l ON l.org_id = t.org_id
+             JOIN json_each(?) j ON l.name = j.value
+             WHERE t.account_id = ? AND t.txn_id = ?",
+            params![
+                serde_json::to_string(&r.labels).expect("names serialise"),
+                parent.account_id,
+                txn_id,
+            ],
+        );
     }
     db::run(db, batch).await?;
     Ok(())
 }
 
-/// Every row valid, ids belonging to this split, types on the list (in its spelling), and the
+/// Every row valid, ids belonging to this split, labels on the list (in its spelling), and the
 /// amounts adding up to zero.
 async fn check_rows(
     db: &Db,
@@ -292,25 +310,28 @@ async fn check_rows(
             }
         };
         total += cents;
-        let category = match r
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            None => None,
-            Some(t) => match statement_types::canonical_name(db, org_id, t).await? {
-                Some(name) => Some(name),
-                None => return invalid(format!("Row {n}: {t:?} isn't on the types list.")),
-            },
-        };
+        let mut labels = Vec::new();
+        for t in r.labels.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            match statement_labels::canonical_name(db, org_id, t).await? {
+                Some(name) => {
+                    statements_core::labels::add(&mut labels, &name);
+                }
+                None => return invalid(format!("Row {n}: {t:?} isn't on the labels list.")),
+            }
+        }
+        if labels.len() > statement_labels::MAX_ROW_LABELS {
+            return invalid(format!(
+                "Row {n}: at most {} labels.",
+                statement_labels::MAX_ROW_LABELS
+            ));
+        }
         checked.push(CheckedRow {
             id: r.id,
             date,
             effective_date,
             description,
             amount_cents: cents,
-            category,
+            labels,
         });
     }
     if total != 0 {
@@ -471,7 +492,7 @@ mod tests {
         .await
         .unwrap();
         db::query(
-            "INSERT INTO statement_types (org_id, name) VALUES (?1, 'RENT'), (?1, 'UTILITIES')",
+            "INSERT INTO statement_labels (org_id, name) VALUES (?1, 'RENT'), (?1, 'UTILITIES')",
         )
         .bind(org)
         .execute(&db)
@@ -479,8 +500,8 @@ mod tests {
         .unwrap();
         let parent: i64 = db::query_scalar(
             "INSERT INTO statement_transactions
-                 (org_id, account_id, txn_id, date, amount_cents, description, currency, type)
-             VALUES (?, ?, 77, '2025-06-02', 1000000, 'TENANT', 'ZAR', 'RENT') RETURNING id",
+                 (org_id, account_id, txn_id, date, amount_cents, description, currency)
+             VALUES (?, ?, 77, '2025-06-02', 1000000, 'TENANT', 'ZAR') RETURNING id",
         )
         .bind(org)
         .bind(account)
@@ -490,14 +511,14 @@ mod tests {
         (db, org, parent, 77)
     }
 
-    fn row(description: &str, amount: &str, category: Option<&str>) -> SplitRowInput {
+    fn row(description: &str, amount: &str, label: Option<&str>) -> SplitRowInput {
         SplitRowInput {
             id: None,
             date: "2025-06-02".into(),
             effective_date: None,
             description: description.into(),
             amount: amount.into(),
-            category: category.map(Into::into),
+            labels: label.map(|l| vec![l.into()]).unwrap_or_default(),
         }
     }
 
@@ -542,13 +563,13 @@ mod tests {
             .map(|r| {
                 (
                     r.amount_cents,
-                    r.category.as_deref(),
+                    r.labels.first().map(String::as_str),
                     r.effective_date.as_deref(),
                     r.currency.as_str(),
                 )
             })
             .collect();
-        // Amounts in cents; the list's spelling of the type.
+        // Amounts in cents; the list's spelling of the label.
         assert_eq!(
             got,
             [
@@ -558,13 +579,18 @@ mod tests {
         );
         assert_eq!(rows[0].txn_id, split_row_id(txn, 0));
         assert_eq!(rows[1].txn_id, split_row_id(txn, 1));
-        let manual: i64 = db::query_scalar(
-            "SELECT count(*) FROM statement_transactions WHERE split_of IS NOT NULL AND type_manual = 1",
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        assert_eq!(manual, 2);
+        // Saved again with other labels: exactly those.
+        let mut both = row("Split out utilities from rent", "-4726.16", Some("RENT"));
+        both.id = Some(rows[0].id);
+        both.labels.push("utilities".into());
+        let mut none = row("Utilities payment", "4726.16", None);
+        none.id = Some(rows[1].id);
+        save_split(&db, org, parent, vec![both, none])
+            .await
+            .unwrap();
+        let rows = rows_of(&db, txn).await;
+        assert_eq!(rows[0].labels, ["RENT", "UTILITIES"]);
+        assert!(rows[1].labels.is_empty());
 
         // What "Send to Google Sheets" adds after the row.
         let account: i64 = db::query_scalar("SELECT id FROM statement_accounts")
@@ -587,7 +613,7 @@ mod tests {
             .contains("add up to 1.00"));
         assert!(err(vec![row("A", "-1", Some("NOPE")), row("B", "1", None)])
             .await
-            .contains("isn't on the types list"));
+            .contains("isn't on the labels list"));
         assert!(err(vec![row("A", "0", None)])
             .await
             .contains("can't be zero"));

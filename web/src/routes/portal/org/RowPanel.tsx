@@ -2,7 +2,6 @@ import { createMemo, createResource, createSignal, For, onCleanup, onMount, Show
 import { Portal } from "solid-js/web";
 import { Link } from "@tanstack/solid-router";
 import FileX from "lucide-solid/icons/file-x";
-import Hand from "lucide-solid/icons/hand";
 import Loader2 from "lucide-solid/icons/loader-circle";
 import Paperclip from "lucide-solid/icons/paperclip";
 import Plus from "lucide-solid/icons/plus";
@@ -20,6 +19,7 @@ import { can } from "~/lib/orgs";
 import {
   amountCents,
   attachDocument,
+  changeRowsLabels,
   deleteRow,
   detachDocument,
   fetchRow,
@@ -36,8 +36,9 @@ import {
   type SplitRow,
   type SplitRowInput,
 } from "~/lib/statements";
-import { cn, selectValue, settled } from "~/lib/utils";
+import { cn, settled } from "~/lib/utils";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
+import { LabelPicker, LabelPill, LabelPills } from "~/routes/portal/org/Labels";
 
 /** How far an effective date may be from the row's date, in days (statements-core `MAX_EFFECTIVE_DAYS`). */
 const MAX_EFFECTIVE_DAYS = 366;
@@ -50,22 +51,24 @@ const folderLabel = (folder: string) => `Documents / ${folder ? folder.split("/"
 /** What the panel reports back to the grid after a change, so its row stays in step. */
 export type RowChange = {
   id: number;
-  type: string | null;
-  type_manual: boolean;
+  labels: string[];
   effective_date: string | null;
   attachments: number;
 };
 
 /**
- * A row's details in a panel at the side of the window: what it is, its type (editable), the
+ * A row's details in a panel at the side of the window: what it is, its labels (editable), the
  * statement(s) it came from, and the documents attached to it (attach from existing Documents,
  * or remove the link). Escape or ✕ closes it.
  */
 export function RowPanel(props: {
   rowId: number;
-  types: string[];
-  /** Saves a row's type by hand (null clears it). */
-  setType: (rowId: number, type: string | null) => Promise<void>;
+  /** The org's labels list. */
+  labels: string[];
+  /** Saves a row's labels; updates the grid. */
+  setLabels: (rowId: number, labels: string[]) => Promise<void>;
+  /** Adds a name to the org's labels list. */
+  createLabel: (name: string) => Promise<void>;
   onChanged: (change: RowChange) => void;
   /** Rows were added or removed (a split saved): the grid reloads. */
   onRowsChanged: () => void;
@@ -88,8 +91,7 @@ export function RowPanel(props: {
   const report = (r: RowDetail) =>
     props.onChanged({
       id: r.id,
-      type: r.type,
-      type_manual: r.type_manual,
+      labels: r.labels,
       effective_date: r.effective_date,
       attachments: r.documents.length,
     });
@@ -108,14 +110,16 @@ export function RowPanel(props: {
     }
   };
 
-  const changeType = async (type: string | null) => {
+  const changeLabels = async (labels: string[]) => {
     setBusy(true);
     setError(null);
     try {
-      await props.setType(props.rowId, type);
+      await props.setLabels(props.rowId, labels);
+      // Shown at once; the server's order (by name) follows with the reload.
+      mutate((r) => r && { ...r, labels });
       await refetch();
     } catch (e) {
-      setError(errorText(e, "Couldn't change the category."));
+      setError(errorText(e, "Couldn't change the labels."));
     } finally {
       setBusy(false);
     }
@@ -227,31 +231,23 @@ export function RowPanel(props: {
                   </dl>
                 </section>
 
-                {/* Type */}
+                {/* Labels */}
                 <section>
-                  <label for="row-type" class="text-xs text-muted-foreground">Category</label>
-                  <div class="mt-1 flex items-center gap-2">
-                    <select
-                      id="row-type"
-                      value={selectValue(r().type ?? "", props.types)}
-                      onChange={(e) => void changeType(e.currentTarget.value || null)}
-                      disabled={!canEdit || busy()}
-                      class="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                    >
-                      <option value="">No category</option>
-                      <Show when={r().type && !props.types.includes(r().type!)}>
-                        <option value={r().type!}>{r().type}</option>
-                      </Show>
-                      <For each={props.types}>{(t) => <option value={t}>{t}</option>}</For>
-                    </select>
-                  </div>
-                  <p class="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
-                    <Show
-                      when={r().type_manual}
-                      fallback={r().type ? "Set by a category rule. Pick one to set it by hand." : "No rule matched."}
-                    >
-                      <Hand size={11} /> Set by hand: saving a statement won't change it.
+                  <label for="row-labels" class="text-xs text-muted-foreground">Labels</label>
+                  <div class="mt-1">
+                    <Show when={canEdit} fallback={<LabelPills labels={r().labels} wrap />}>
+                      <LabelPicker
+                        id="row-labels"
+                        all={props.labels}
+                        value={r().labels}
+                        onChange={(labels) => void changeLabels(labels)}
+                        onCreate={props.createLabel}
+                        disabled={busy()}
+                      />
                     </Show>
+                  </div>
+                  <p class="mt-1 text-xs text-muted-foreground">
+                    Label rules add labels when a statement is saved; they never take one off.
                   </p>
                 </section>
 
@@ -324,13 +320,13 @@ export function RowPanel(props: {
                     <ul class="mt-2 flex flex-col gap-1">
                       <For
                         each={r().splits}
-                        fallback={<li class="text-sm text-muted-foreground">Not split. Split it to move part of the amount to another category or date.</li>}
+                        fallback={<li class="text-sm text-muted-foreground">Not split. Split it to move part of the amount to other labels or another date.</li>}
                       >
                         {(s) => <SplitRowItem row={s} onOpen={props.onOpenRow} />}
                       </For>
                     </ul>
                     <Show when={splitting()}>
-                      <SplitDialog row={r()} types={props.types} onSave={saveSplitRows} onClose={() => setSplitting(false)} />
+                      <SplitDialog row={r()} labels={props.labels} onCreate={props.createLabel} onSave={saveSplitRows} onClose={() => setSplitting(false)} />
                     </Show>
                   </section>
                 </Show>
@@ -501,9 +497,11 @@ function SplitRowItem(props: { row: SplitRow; onOpen: (id: number) => void }) {
       >
         <span class="w-24 shrink-0 text-xs text-muted-foreground">{formatDate(props.row.effective_date ?? props.row.date)}</span>
         <span class="min-w-0 flex-1 truncate">{props.row.description}</span>
-        <Show when={props.row.type}>
-          <span class="shrink-0 rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-xs font-medium">{props.row.type}</span>
-        </Show>
+        <span class="max-w-[45%] shrink-0">
+          <Show when={props.row.labels.length}>
+            <LabelPills labels={props.row.labels} max={2} />
+          </Show>
+        </span>
         <span class={cn("shrink-0 font-mono tabular-nums", !isNegative(props.row.amount_cents) && "text-emerald-600 dark:text-emerald-400")}>
           {formatAmount(props.row.amount_cents)}
         </span>
@@ -513,13 +511,15 @@ function SplitRowItem(props: { row: SplitRow; onOpen: (id: number) => void }) {
 }
 
 /**
- * A dialog for a row's split: the amount to move, the type it moves to, and optionally the date it
- * counts towards. "Split" adds the usual pair of rows: the amount taken off the row's own type, and
- * put on the chosen type (and effective date). They add up to zero; the original row stays as it is.
+ * A dialog for a row's split: the amount to move, the labels it moves to, and optionally the date it
+ * counts towards. "Split" adds the usual pair of rows: the amount taken off under the row's own
+ * labels, and put on the chosen labels (and effective date). They add up to zero; the original row stays as it is.
  */
 function SplitDialog(props: {
   row: RowDetail;
-  types: string[];
+  /** The org's labels list. */
+  labels: string[];
+  onCreate: (name: string) => Promise<void>;
   onSave: (rows: SplitRowInput[]) => Promise<void>;
   onClose: () => void;
 }) {
@@ -539,7 +539,7 @@ function SplitDialog(props: {
   const movedCents = pair ? pair.moved.amount_cents : null;
 
   const [amount, setAmount] = createSignal(movedCents !== null ? formatCents(Math.abs(movedCents)) : "");
-  const [type, setType] = createSignal(pair?.moved.type ?? "");
+  const [labels, setLabels] = createSignal<string[]>(pair?.moved.labels ?? []);
   const [effective, setEffective] = createSignal(pair?.moved.effective_date ?? "");
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -565,7 +565,7 @@ function SplitDialog(props: {
                 effective_date: p.effective_date,
                 description: `(Split) ${description}`,
                 amount: formatCents(-sign * portion),
-                type: p.type,
+                labels: p.labels,
               },
               {
                 id: pair?.moved.id,
@@ -573,7 +573,7 @@ function SplitDialog(props: {
                 effective_date: effective() || null,
                 description,
                 amount: formatCents(sign * portion),
-                type: type() || null,
+                labels: labels(),
               },
             ],
       );
@@ -618,7 +618,7 @@ function SplitDialog(props: {
           </button>
         </div>
 
-        {/* The row being split: its amount and type matter most. */}
+        {/* The row being split: its amount and labels matter most. */}
         <div class="flex flex-col gap-3 rounded-lg border border-border bg-secondary/20 p-4">
           <div class="flex items-start justify-between gap-4">
             <div class="min-w-0">
@@ -628,9 +628,11 @@ function SplitDialog(props: {
               </p>
             </div>
             <div class="flex min-w-0 flex-col items-end">
-              <span class="text-xs text-muted-foreground">Category</span>
-              <Show when={p.type} fallback={<span class="mt-1 text-sm text-muted-foreground">No category</span>}>
-                <span class="mt-1 rounded-full border border-border bg-secondary/60 px-2.5 py-0.5 text-sm font-medium">{p.type}</span>
+              <span class="text-xs text-muted-foreground">Labels</span>
+              <Show when={p.labels.length} fallback={<span class="mt-1 text-sm text-muted-foreground">No labels</span>}>
+                <span class="mt-1 flex flex-wrap justify-end gap-1">
+                  <LabelPills labels={p.labels} wrap />
+                </span>
               </Show>
             </div>
           </div>
@@ -657,16 +659,10 @@ function SplitDialog(props: {
               ref={(el) => queueMicrotask(() => el.focus())}
             />
           </label>
-          <label class="flex flex-col gap-1">
-            <span class="text-xs text-muted-foreground">Category</span>
-            <select class={fieldClass} value={selectValue(type(), props.types)} onChange={(e) => setType(e.currentTarget.value)}>
-              <option value="">No category</option>
-              <Show when={type() && !props.types.includes(type())}>
-                <option value={type()}>{type()}</option>
-              </Show>
-              <For each={props.types}>{(t) => <option value={t}>{t}</option>}</For>
-            </select>
-          </label>
+          <div class="flex flex-col gap-1">
+            <label for="split-labels" class="text-xs text-muted-foreground">Labels of the amount moved</label>
+            <LabelPicker id="split-labels" all={props.labels} value={labels()} onChange={setLabels} onCreate={props.onCreate} />
+          </div>
           <div class="flex flex-col gap-1">
             <span class="text-xs text-muted-foreground">Effective date (optional)</span>
             <div class="flex items-center gap-2">
@@ -802,15 +798,16 @@ async function eachOf<T>(items: T[], fn: (item: T) => Promise<void>, onProgress:
 }
 
 /**
- * The side panel for several rows selected in the grid: change their category or effective date,
+ * The side panel for several rows selected in the grid: add or take off labels, change their effective date,
  * attach a document to all of them, or delete them, in one go. Splitting is one row at a time.
  * The panel follows the selection, so it stays up to date as the rows change.
  */
 export function RowsPanel(props: {
   rows: OrgTransaction[];
-  types: string[];
-  /** Saves a row's category by hand (null clears it); updates the grid. */
-  setType: (rowId: number, type: string | null) => Promise<void>;
+  /** The org's labels list. */
+  labels: string[];
+  /** Adds a name to the org's labels list. */
+  createLabel: (name: string) => Promise<void>;
   /** Updates one row in the grid after a change here. */
   onPatched: (id: number, patch: Partial<OrgTransaction>) => void;
   /** Rows were removed: the grid reloads. */
@@ -837,8 +834,12 @@ export function RowsPanel(props: {
     const values = new Set(props.rows.map(get));
     return values.size === 1 ? [...values][0] : undefined;
   };
-  const MIXED = "\u0000mixed";
-  const commonType = () => common((r) => r.type ?? "");
+  /** The labels on the selected rows, each with how many of them have it, by name. */
+  const labelCounts = createMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of props.rows) for (const l of r.labels) counts.set(l, (counts.get(l) ?? 0) + 1);
+    return [...counts].sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  });
   const commonEffective = () => common((r) => r.effective_date ?? "");
   // An effective date has to be within a year of each row's date: the window they all allow.
   const effectiveMin = () => (n() ? addDays(dates()[n() - 1], -MAX_EFFECTIVE_DAYS) : "");
@@ -868,13 +869,26 @@ export function RowsPanel(props: {
       });
   };
 
-  const setType = (type: string | null) =>
-    apply(
-      "Setting the category",
-      props.rows.filter((r) => r.type !== type || !r.type_manual),
-      (r) => props.setType(r.id, type),
-      (k) => (type ? `${type} set on ${rowsWord(k)}.` : `Category cleared on ${rowsWord(k)}.`),
-    );
+  /** Adds `label` to the selected rows without it, or takes it off those with it: one request. */
+  const changeLabel = async (label: string, add: boolean) => {
+    const has = (r: OrgTransaction) => r.labels.some((l) => l.toLowerCase() === label.toLowerCase());
+    const rows = props.rows.filter((r) => has(r) !== add);
+    setMessage(null);
+    if (rows.length === 0) {
+      setMessage({ text: "Nothing to change: every row already has that.", error: false });
+      return;
+    }
+    setProgress({ what: add ? `Adding ${label}` : `Taking off ${label}`, done: 0, of: rows.length });
+    try {
+      const saved = await changeRowsLabels(org.slug, rows.map((r) => r.id), add ? { add: [label] } : { remove: [label] });
+      for (const r of rows) props.onPatched(r.id, { labels: saved.rows[r.id] ?? [] });
+      setMessage({ text: add ? `${label} added to ${rowsWord(rows.length)}.` : `${label} taken off ${rowsWord(rows.length)}.`, error: false });
+    } catch (e) {
+      setMessage({ text: errorText(e, "Couldn't change the labels."), error: true });
+    } finally {
+      setProgress(null);
+    }
+  };
 
   const setEffective = (d: string | null) =>
     apply(
@@ -983,33 +997,39 @@ export function RowsPanel(props: {
               </ul>
             </section>
 
-            {/* Category */}
+            {/* Labels */}
             <section>
-              <label for="rows-type" class="text-xs text-muted-foreground">Category</label>
-              <div class="mt-1 flex items-center gap-2">
-                <select
-                  id="rows-type"
-                  value={commonType() === undefined ? MIXED : selectValue(commonType()!, props.types)}
-                  onChange={(e) => {
-                    const v = e.currentTarget.value;
-                    if (v !== MIXED) void setType(v || null);
-                  }}
-                  disabled={!canEdit || busy()}
-                  class={fieldClass}
-                >
-                  <Show when={commonType() === undefined}>
-                    <option value={MIXED} disabled>
-                      Mixed
-                    </option>
-                  </Show>
-                  <option value="">No category</option>
-                  <Show when={commonType() && !props.types.includes(commonType()!)}>
-                    <option value={commonType()!}>{commonType()}</option>
-                  </Show>
-                  <For each={props.types}>{(t) => <option value={t}>{t}</option>}</For>
-                </select>
-              </div>
-              <p class="mt-1 text-xs text-muted-foreground">Picking one sets it on every selected row, by hand: saving a statement won't change it.</p>
+              <span class="text-xs text-muted-foreground">Labels</span>
+              <Show when={labelCounts().length} fallback={<p class="mt-1 text-sm text-muted-foreground">None of the selected rows has a label.</p>}>
+                <ul class="mt-1 flex flex-wrap gap-1.5">
+                  <For each={labelCounts()}>
+                    {([label, k]) => (
+                      <li class="inline-flex items-center gap-1" title={`${rowsWord(k)} of ${rowsWord(n())}`}>
+                        <LabelPill name={label} onRemove={canEdit ? () => void changeLabel(label, false) : undefined} disabled={busy()} />
+                        <Show when={k < n()}>
+                          <span class="text-[11px] tabular-nums text-muted-foreground">
+                            {k}/{n()}
+                          </span>
+                        </Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </Show>
+              <Show when={canEdit}>
+                <div class="mt-2">
+                  <LabelPicker
+                    id="rows-labels"
+                    all={props.labels}
+                    value={[]}
+                    onChange={(chosen) => chosen.length && void changeLabel(chosen[chosen.length - 1], true)}
+                    onCreate={props.createLabel}
+                    disabled={busy()}
+                    placeholder="Add a label to every selected row…"
+                  />
+                </div>
+                <p class="mt-1 text-xs text-muted-foreground">× takes a label off every selected row that has it.</p>
+              </Show>
             </section>
 
             {/* Effective date */}

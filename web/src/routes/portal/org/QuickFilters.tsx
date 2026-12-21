@@ -48,7 +48,7 @@ const GRIDS: Record<Grid, { label: string; tab: string; what: string; intro: str
     tab: "Statement",
     what: "rows",
     intro:
-      "They pick rows, e.g. type IN ('RENT', 'UTILITIES'), description LIKE '%uber%' or day() >= '2025-03-01' AND day() < '2026-03-01'. day() is a row's date, or its effective date when the grid's Effective dates switch is on.",
+      "They pick rows, e.g. label IN ('RENT', 'UTILITIES'), description LIKE '%uber%' or day() >= '2025-03-01' AND day() < '2026-03-01'. day() is a row's date, or its effective date when the grid's Effective dates switch is on.",
   },
   summary: {
     label: "Summary grid",
@@ -58,7 +58,7 @@ const GRIDS: Record<Grid, { label: string; tab: string; what: string; intro: str
   },
 };
 const EXAMPLES: Record<Grid, string> = {
-  statement: "e.g. type IN ('RENT', 'UTILITIES') AND day() >= '2025-03-01'",
+  statement: "e.g. label IN ('RENT', 'UTILITIES') AND day() >= '2025-03-01'",
   summary: "e.g. month >= '2025-03' AND closing < 0",
 };
 
@@ -406,7 +406,7 @@ function FiltersEditor(props: { state: AccountState; grid: Grid }) {
           <aside class="flex flex-col gap-4 self-start lg:sticky lg:top-4">
             <p class="text-xs text-muted-foreground">
               Click a name to put it where the cursor is in an expression. Text goes in quotes; comparisons of text ignore case; a row
-              without a category counts as "not" any category.
+              without labels counts as "not" any label. label = 'X' is true when X is one of a row's labels.
             </p>
             <Show when={settled(fields)}>
               {(f) => (

@@ -11,32 +11,33 @@ import { Input } from "~/components/ui/input";
 import { can } from "~/lib/orgs";
 import {
   applyRules,
-  createType,
-  deleteType,
+  createLabel,
+  deleteLabel,
+  fetchLabels,
   fetchRules,
-  fetchTypes,
   formatAmount,
   formatDate,
+  type LabelChange,
+  type LabelInfo,
   previewApplyRules,
-  renameType,
+  renameLabel,
   type Rule,
   saveRules,
-  type TypeChange,
-  type TypeInfo,
   type Account,
 } from "~/lib/statements";
 import { cn, selectValue, settled } from "~/lib/utils";
 import { Allowed } from "~/routes/portal/Layout";
+import { LabelPill, LabelPills } from "~/routes/portal/org/Labels";
 import { useOrg } from "~/routes/portal/org/OrgLayout";
 import { StatementsShell } from "~/routes/portal/org/StatementsShell";
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
 /** A rule as edited: texts one per line, amounts as typed. */
-type Draft = { type: string; contains: string; min: string; max: string };
+type Draft = { label: string; contains: string; min: string; max: string };
 
 const toDraft = (r: Rule): Draft => ({
-  type: r.type,
+  label: r.label,
   contains: r.contains.join("\n"),
   min: r.min_amount?.toString() ?? "",
   max: r.max_amount?.toString() ?? "",
@@ -46,13 +47,13 @@ const amount = (s: string) => (s.trim() === "" ? null : Number(s.trim()));
 
 // Lines are kept as typed (a trailing space can matter), apart from dropping blank ones.
 const toRule = (d: Draft): Rule => ({
-  type: d.type,
+  label: d.label,
   contains: d.contains.split("\n").filter((l) => l.trim() !== ""),
   min_amount: amount(d.min),
   max_amount: amount(d.max),
 });
 
-const blank = (): Draft => ({ type: "", contains: "", min: "", max: "" });
+const blank = (): Draft => ({ label: "", contains: "", min: "", max: "" });
 
 const FIELD = "h-9";
 
@@ -60,8 +61,8 @@ function RuleCard(props: {
   index: number;
   draft: Draft;
   count: number;
-  /** Type names on the org's list. */
-  types: string[];
+  /** Label names on the org's list. */
+  labels: string[];
   editable: boolean;
   /** Set when this rule is saved as shown, so it can be applied to stored rows. */
   onApply?: () => void;
@@ -84,7 +85,7 @@ function RuleCard(props: {
                   size="sm"
                   class="mr-1 h-8"
                   onClick={() => apply()()}
-                  title="Set this rule's category on the rows already saved in this bank account"
+                  title="Add this rule's label to the rows already saved in this bank account"
                 >
                   <Play size={14} /> Apply now
                 </Button>
@@ -104,22 +105,22 @@ function RuleCard(props: {
       </div>
       <div class="mt-3 grid gap-3 md:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
         <div class="flex flex-col gap-1.5">
-          <label for={id("type")} class="text-xs text-muted-foreground">Category</label>
+          <label for={id("label")} class="text-xs text-muted-foreground">Adds the label</label>
           <select
-            id={id("type")}
-            value={selectValue(props.draft.type, props.types)}
-            onChange={(e) => set({ type: e.currentTarget.value })}
+            id={id("label")}
+            value={selectValue(props.draft.label, props.labels)}
+            onChange={(e) => set({ label: e.currentTarget.value })}
             disabled={!props.editable}
             class="h-9 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           >
             <option value="" disabled>
-              Choose a category
+              Choose a label
             </option>
             {/* A name that isn't on the list any more still shows, so it can be changed. */}
-            <Show when={props.draft.type && props.types.length > 0 && !props.types.includes(props.draft.type)}>
-              <option value={props.draft.type}>{props.draft.type} (not on the list)</option>
+            <Show when={props.draft.label && props.labels.length > 0 && !props.labels.includes(props.draft.label)}>
+              <option value={props.draft.label}>{props.draft.label} (not on the list)</option>
             </Show>
-            <For each={props.types}>{(t) => <option value={t}>{t}</option>}</For>
+            <For each={props.labels}>{(t) => <option value={t}>{t}</option>}</For>
           </select>
         </div>
         <div class="flex flex-col gap-1.5">
@@ -186,8 +187,8 @@ function IconButton(props: { label: string; onClick: () => void; disabled?: bool
 }
 
 /**
- * Applying saved rules to the rows already stored in the account: lists every row whose type
- * would change (from → to, and which rule) and changes them only when accepted.
+ * Applying saved rules to the rows already stored in the account: lists every row that would get
+ * labels (its labels now, and those added) and adds them only when accepted.
  */
 function ApplyDialog(props: {
   /** null = closed; otherwise the rule to apply (0-based), or "all". */
@@ -248,8 +249,8 @@ function ApplyDialog(props: {
           {title()} to {props.account.name}
         </h2>
         <p class="text-sm text-muted-foreground">
-          These rows already saved in {props.account.name} would get a new category. Hand-set categories aren't changed, and rows no rule
-          matches keep theirs. Check them before accepting: there's no undo.
+          These rows already saved in {props.account.name} would get the labels shown. Rules only add labels: none are taken off. Check
+          them before accepting: there's no undo.
         </p>
 
         <Show when={changes.loading}>
@@ -263,7 +264,7 @@ function ApplyDialog(props: {
         <Show when={changes.state === "ready"}>
           <Show
             when={list().length > 0}
-            fallback={<p class="rounded-lg bg-secondary/30 p-3 text-sm text-muted-foreground">Nothing would change: every row already has the category the rules give it.</p>}
+            fallback={<p class="rounded-lg bg-secondary/30 p-3 text-sm text-muted-foreground">Nothing would change: every row already has the labels the rules give it.</p>}
           >
             <p class="text-sm font-medium">
               {list().length.toLocaleString()} {list().length === 1 ? "row" : "rows"} would change
@@ -275,25 +276,23 @@ function ApplyDialog(props: {
                     <th class="px-3 py-2 font-medium">Date</th>
                     <th class="px-3 py-2 font-medium">Description</th>
                     <th class="px-3 py-2 text-right font-medium">Amount</th>
-                    <th class="px-3 py-2 font-medium">Category now</th>
-                    <th class="px-3 py-2 font-medium">New category</th>
-                    <Show when={props.scope === "all"}>
-                      <th class="px-3 py-2 font-medium">Rule</th>
-                    </Show>
+                    <th class="px-3 py-2 font-medium">Labels now</th>
+                    <th class="px-3 py-2 font-medium">Adds</th>
                   </tr>
                 </thead>
                 <tbody>
                   <For each={list()}>
-                    {(c: TypeChange) => (
+                    {(c: LabelChange) => (
                       <tr class="border-t border-border">
                         <td class="whitespace-nowrap px-3 py-1.5 tabular-nums">{formatDate(c.date)}</td>
                         <td class="px-3 py-1.5">{c.description}</td>
                         <td class="whitespace-nowrap px-3 py-1.5 text-right font-mono tabular-nums">{formatAmount(c.amount_cents)}</td>
-                        <td class="px-3 py-1.5 text-muted-foreground">{c.from ?? "—"}</td>
-                        <td class="px-3 py-1.5 font-medium">{c.to}</td>
-                        <Show when={props.scope === "all"}>
-                          <td class="px-3 py-1.5 tabular-nums text-muted-foreground">{c.rule + 1}</td>
-                        </Show>
+                        <td class="px-3 py-1.5">
+                          <LabelPills labels={c.labels} wrap />
+                        </td>
+                        <td class="px-3 py-1.5">
+                          <LabelPills labels={c.add} wrap />
+                        </td>
                       </tr>
                     )}
                   </For>
@@ -322,12 +321,12 @@ function ApplyDialog(props: {
   );
 }
 
-/** The org's types: add, rename (everywhere), delete (only when unused). */
-function TypesList(props: {
-  types: TypeInfo[] | undefined;
+/** The org's labels: add, rename (everywhere), delete (only when unused). */
+function LabelsList(props: {
+  labels: LabelInfo[] | undefined;
   error: unknown;
   editable: boolean;
-  onChange: (types: TypeInfo[]) => void;
+  onChange: (labels: LabelInfo[]) => void;
   onRenamed: (from: string, to: string) => void;
 }) {
   const org = useOrg();
@@ -337,7 +336,7 @@ function TypesList(props: {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
-  const run = async (fn: () => Promise<TypeInfo[]>, fallback: string) => {
+  const run = async (fn: () => Promise<LabelInfo[]>, fallback: string) => {
     setBusy(true);
     setError(null);
     try {
@@ -352,43 +351,44 @@ function TypesList(props: {
   };
   const add = async (e: SubmitEvent) => {
     e.preventDefault();
-    if (adding().trim() && (await run(() => createType(org.slug, adding()), "Couldn't add the category."))) setAdding("");
+    if (adding().trim() && (await run(() => createLabel(org.slug, adding()), "Couldn't add the label."))) setAdding("");
   };
-  const rename = async (e: SubmitEvent, t: TypeInfo) => {
+  const rename = async (e: SubmitEvent, t: LabelInfo) => {
     e.preventDefault();
     const to = name().trim();
     if (!to || to === t.name) return setEditing(null);
-    if (await run(() => renameType(org.slug, t.id, to), "Couldn't rename the category.")) {
+    if (await run(() => renameLabel(org.slug, t.id, to), "Couldn't rename the label.")) {
       props.onRenamed(t.name, to);
       setEditing(null);
     }
   };
-  const remove = (t: TypeInfo) => run(() => deleteType(org.slug, t.id), "Couldn't delete the category.");
-  const uses = (t: TypeInfo) =>
+  const remove = (t: LabelInfo) => run(() => deleteLabel(org.slug, t.id), "Couldn't delete the label.");
+  const uses = (t: LabelInfo) =>
     [t.rows && `${t.rows} ${t.rows === 1 ? "row" : "rows"}`, t.rules && `${t.rules} ${t.rules === 1 ? "rule" : "rules"}`]
       .filter(Boolean)
       .join(", ") || "unused";
 
   return (
     <section class="rounded-xl border border-border p-4">
-      <h2 class="text-sm font-medium">Categories</h2>
+      <h2 class="text-sm font-medium">Labels</h2>
       <p class="mt-1 text-xs text-muted-foreground">
-        The categories rows can have. Rules and the Transactions grid choose from this list. Renaming a category renames it on every row and rule.
+        The labels rows can have (a row can have several). Rules and the Transactions grid choose from this list. Renaming a label renames it on
+        every row, rule and quick filter.
       </p>
       <Show when={props.error}>
-        <p class="mt-3 text-sm text-red-500">{errorText(props.error, "Couldn't load the categories.")}</p>
+        <p class="mt-3 text-sm text-red-500">{errorText(props.error, "Couldn't load the labels.")}</p>
       </Show>
-      <Show when={props.types}>
+      <Show when={props.labels}>
         {(list) => (
           <ul class="mt-3 flex flex-wrap gap-2">
-            <For each={list()} fallback={<li class="text-sm text-muted-foreground">No categories yet.</li>}>
+            <For each={list()} fallback={<li class="text-sm text-muted-foreground">No labels yet.</li>}>
               {(t) => (
-                <li class="flex items-center gap-1 rounded-full border border-border bg-secondary/30 py-0.5 pl-3 pr-1 text-sm">
+                <li class="flex items-center gap-1 rounded-full border border-border bg-secondary/30 py-0.5 pl-1 pr-1 text-sm">
                   <Show
                     when={editing() === t.id}
                     fallback={
                       <>
-                        <span class="font-medium">{t.name}</span>
+                        <LabelPill name={t.name} />
                         <span class="text-xs text-muted-foreground">· {uses(t)}</span>
                         <Show when={props.editable}>
                           <IconButton
@@ -443,9 +443,9 @@ function TypesList(props: {
             class="h-9"
             value={adding()}
             onInput={(e) => setAdding(e.currentTarget.value)}
-            placeholder="New category, e.g. FEES"
+            placeholder="New label, e.g. FEES"
             maxLength={100}
-            aria-label="New category"
+            aria-label="New label"
             disabled={busy()}
           />
           <Button type="submit" size="sm" variant="outline" disabled={busy() || !adding().trim()}>
@@ -474,11 +474,11 @@ function RulesEditor(props: { account: () => Account }) {
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
   const [applying, setApplying] = createSignal<number | "all" | null>(null);
-  const [types, { mutate: setTypes }] = createResource(() => org.slug, fetchTypes);
-  const typeNames = () => (settled(types) ?? []).map((t) => t.name);
-  // A rename also renames the type in rules (saved and unsaved), as the server does for saved ones.
+  const [labels, { mutate: setLabels }] = createResource(() => org.slug, fetchLabels);
+  const labelNames = () => (settled(labels) ?? []).map((t) => t.name);
+  // A rename also renames the label in rules (saved and unsaved), as the server does for saved ones.
   const renamed = (from: string, to: string) => {
-    const swap = (list: Draft[]) => list.map((d) => (d.type === from ? { ...d, type: to } : d));
+    const swap = (list: Draft[]) => list.map((d) => (d.label === from ? { ...d, label: to } : d));
     setDrafts(swap);
     setSaved((json) => JSON.stringify(swap(JSON.parse(json) as Draft[])));
   };
@@ -496,7 +496,7 @@ function RulesEditor(props: { account: () => Account }) {
 
   const dirty = () => JSON.stringify(drafts()) !== saved();
   const rules = () => drafts().map(toRule);
-  const missingType = () => drafts().findIndex((d) => !d.type);
+  const missingLabel = () => drafts().findIndex((d) => !d.label);
   const invalidAmount = () =>
     drafts().findIndex((d) => [d.min, d.max].some((v) => v.trim() !== "" && !Number.isFinite(Number(v.trim()))));
 
@@ -519,9 +519,9 @@ function RulesEditor(props: { account: () => Account }) {
   const save = async () => {
     setError(null);
     setNotice(null);
-    const untyped = missingType();
-    if (untyped >= 0) {
-      setError(`Rule ${untyped + 1}: choose a category.`);
+    const unlabelled = missingLabel();
+    if (unlabelled >= 0) {
+      setError(`Rule ${unlabelled + 1}: choose a label.`);
       return;
     }
     const bad = invalidAmount();
@@ -535,7 +535,7 @@ function RulesEditor(props: { account: () => Account }) {
       mutate(data);
       setNotice("Saved. New and re-saved statements use these rules.");
     } catch (e) {
-      setError(errorText(e, "Couldn't save the category rules."));
+      setError(errorText(e, "Couldn't save the label rules."));
     } finally {
       setSaving(false);
     }
@@ -543,24 +543,24 @@ function RulesEditor(props: { account: () => Account }) {
 
   return (
     <div class="mt-6 flex flex-col gap-6">
-      <TypesList
-        types={settled(types)}
-        error={types.error}
+      <LabelsList
+        labels={settled(labels)}
+        error={labels.error}
         editable={editable()}
-        onChange={(list) => setTypes(list)}
+        onChange={(list) => setLabels(list)}
         onRenamed={renamed}
       />
 
       <p class="max-w-3xl text-sm text-muted-foreground">
-        These rules belong to <span class="font-medium text-foreground">{props.account().name}</span>: they set each row's{" "}
-        <span class="font-medium text-foreground">category</span> when a statement is saved into this bank account. They're tried in order and
-        the first match wins. A row no rule matches keeps the category it already had. To apply saved rules to rows already saved, use{" "}
-        <span class="font-medium text-foreground">Apply now</span> on a rule (or Apply all rules): you see every row that would
-        change before anything does. The categories themselves are shared by every bank account.
+        These rules belong to <span class="font-medium text-foreground">{props.account().name}</span>: they add{" "}
+        <span class="font-medium text-foreground">labels</span> to rows when a statement is saved into this bank account. Every rule that
+        matches a row adds its label, and rules never take a label off, so labels set by hand stay. To apply saved rules to rows already
+        saved, use <span class="font-medium text-foreground">Apply now</span> on a rule (or Apply all rules): you see every row that would
+        change before anything does. The labels themselves are shared by every bank account.
       </p>
 
       <Show when={loaded.error}>
-        <p class="text-sm text-red-500">{errorText(loaded.error, "Couldn't load the category rules.")}</p>
+        <p class="text-sm text-red-500">{errorText(loaded.error, "Couldn't load the label rules.")}</p>
       </Show>
 
       <Show when={settled(loaded)}>
@@ -570,7 +570,7 @@ function RulesEditor(props: { account: () => Account }) {
               when={drafts().length > 0}
               fallback={
                 <p class="rounded-xl border border-dashed border-border px-6 py-10 text-center text-sm text-muted-foreground">
-                  No rules yet: every category is left blank.
+                  No rules yet: rows get only the labels set by hand or in the file.
                 </p>
               }
             >
@@ -581,7 +581,7 @@ function RulesEditor(props: { account: () => Account }) {
                       index={i}
                       draft={d()}
                       count={drafts().length}
-                      types={typeNames()}
+                      labels={labelNames()}
                       editable={editable()}
                       onApply={!dirty() && drafts().length > 0 ? () => setApplying(i) : undefined}
                       onChange={(nd) => update(i, nd)}
@@ -604,7 +604,7 @@ function RulesEditor(props: { account: () => Account }) {
                     size="sm"
                     onClick={() => setApplying("all")}
                     disabled={dirty()}
-                    title={dirty() ? "Save the rules first" : "Set the rules' categories on the rows already saved in this bank account"}
+                    title={dirty() ? "Save the rules first" : "Add the rules' labels to the rows already saved in this bank account"}
                   >
                     <Play size={16} /> Apply all rules
                   </Button>
@@ -633,7 +633,7 @@ function RulesEditor(props: { account: () => Account }) {
                 account={props.account()}
                 onApplied={(n) => {
                   setApplying(null);
-                  setNotice(`Applied: ${n.toLocaleString()} ${n === 1 ? "row" : "rows"} changed.`);
+                  setNotice(`Applied: ${n.toLocaleString()} ${n === 1 ? "row" : "rows"} got labels.`);
                 }}
                 onClose={() => setApplying(null)}
               />
@@ -646,7 +646,7 @@ function RulesEditor(props: { account: () => Account }) {
 }
 
 /** /portal/<org>/statements/rules. Viewing needs `read-statements`; editing `write-statements`. */
-export function TypeRulesPage() {
+export function LabelRulesPage() {
   const org = useOrg();
   return (
     <Allowed when={can(org, "read-statements")}>

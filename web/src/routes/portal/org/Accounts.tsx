@@ -29,7 +29,7 @@ export function AccountsSection(props: { state: AccountState }) {
         <h2 class="text-lg font-semibold tracking-tight">Bank accounts</h2>
         <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
           Statements are uploaded into a bank account. Its identifier (usually the bank account number) is checked against the account
-          number a statement states. Each bank account has its own category rules; the categories are shared. Holder, product and starting
+          number a statement states. Each bank account has its own label rules; the labels are shared. Holder, product and starting
           balance are for printed statements.
         </p>
         </div>
@@ -127,7 +127,7 @@ export function AccountsSection(props: { state: AccountState }) {
         title={`Delete ${deleting()?.name ?? "bank account"}?`}
         note={
           <>
-            This deletes the bank account with its saved statements, rows and category rules. Documents (including the statements' own files)
+            This deletes the bank account with its saved statements, rows and label rules. Documents (including the statements' own files)
             stay in Documents. This can't be undone.
           </>
         }

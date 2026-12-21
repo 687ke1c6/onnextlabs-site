@@ -8,7 +8,7 @@
 //! the starting balance at the start of its date), so opening + incoming − outgoing = closing on
 //! every month.
 //!
-//! **Splits.** A split moves part of a row to another category or month, not money in or out. Its
+//! **Splits.** A split moves part of a row to other labels or another month, not money in or out. Its
 //! rows count on the side of the row they split: a R10,000 payment split into R4,726 utilities
 //! still shows R10,000 out (not R4,726 in and R14,726 out), and with effective dates the R4,726 moves
 //! from one month's outgoing to another's.

@@ -40,7 +40,7 @@ Signing in alone grants nothing. Access comes from:
   Organisations, by admins or anyone with `manage-orgs` there); their URL name can't, as it's
   also their folder in file storage. Admins can delete one there too: a preview lists
   everything that goes with it (worked out from the database's foreign keys), and the name is
-  typed to confirm. Memberships, document entries, statements, types and rules are deleted;
+  typed to confirm. Memberships, document entries, statements, labels and rules are deleted;
   accounts stay, and files in storage aren't touched.
 - **Organisation membership**: members land on `/portal`, see their organisations, and open
   each at `/portal/<slug>`. Each membership has one **role**, so someone can be an Admin-org in
@@ -55,7 +55,7 @@ Signing in alone grants nothing. Access comes from:
   | `read-docs`   | Browse documents, download private ones                             |
   | `write-docs`  | Upload documents, create folders                                    |
   | `read-statements`  | View saved bank statements; add them to your own Google Sheet  |
-  | `write-statements` | Upload and delete bank statements; edit the type rules         |
+  | `write-statements` | Upload and delete bank statements; edit the label rules        |
   | `manage-orgs` | Add and remove members, change their roles (`/portal/organisations`) |
   | `write-roles` | Create, edit and delete roles (site-wide, since roles are shared)   |
 
@@ -147,14 +147,14 @@ Each organisation has a **Statements** section (`/portal/<slug>/statements`, nee
   number. Nothing else in Statements is available until the organisation has one; people with
   `write-statements` create, edit and delete accounts (Statements → Accounts, or "New account…"
   in the picker). Names and identifiers are unique within the organisation. Deleting an account
-  shows a preview first and deletes its saved statements, rows and type rules; documents stay.
+  shows a preview first and deletes its saved statements, rows and label rules; documents stay.
 - The page header names the **account you're working in**; the picker at the top right switches
   (remembered per browser).
 - **Transactions**: every row saved in the account, in a grid you can search, filter (month and
-  type from their column headers), sort (shift-click for more than one column) and page
+  labels from their column headers), sort (shift-click for more than one column) and page
   through, with a status bar (count, sum/average/min/max of Amount, paging, Compact and Wide).
   `month` ("Aug 2024") is worked out from the date, exactly as the Google Sheet's is. Click a row
-  for its details, type and attached documents.
+  for its details, labels and attached documents.
 - **Uploads**: drop a bank statement CSV (only Standard Bank CSV so far) to save it into the
   account. When the file states an account number, the preview says whether it **matches** the
   account's identifier. A mismatch doesn't stop the save, but the button becomes "Save to …
@@ -162,13 +162,16 @@ Each organisation has a **Statements** section (`/portal/<slug>/statements`, nee
 - Each row's id is the n8n hash of its date, description and amount, the same id the Google
   Sheets use. A row is stored once per account, so saving a statement again (or one that
   overlaps) updates rows instead of duplicating them.
-- **Types** are a list per organisation, shared by every account: add, rename (renames it on
-  every row and rule) or delete one nobody uses. People with `write-statements` can pick a
-  row's type in the grid or in the upload preview; a picked type is *hand-set* and saving a
-  statement never changes it. Clearing it lets the next save type the row from the rules.
-- **Type rules** belong to an account (Statements → Type rules, for the selected account) and
-  set each row's `type` when a statement is saved into it. They're tried in order and the
-  first match wins; a row no rule matches keeps the type it already had.
+- **Labels** are a list per organisation, shared by every account: add, rename (renames it on
+  every row, rule and quick filter) or delete one nobody uses. A row can have any number of
+  labels, shown as pills in the grid. People with `write-statements` add or take off a row's
+  labels in the grid, the row panel (or for several selected rows at once) or the upload
+  preview. Quick filters compare them with `label = 'RENT'`, `label IN (…)`, `label LIKE …` or
+  `label IS NULL` (no labels). Summaries, printed totals and grouping count a row under each
+  of its labels.
+- **Label rules** belong to an account (Statements → Label rules, for the selected account).
+  When a statement is saved into it, every rule that matches a row adds its label. Rules only
+  ever add labels, never take one off, so labels added by hand stay.
 - **Documents on rows**: attach any existing document from Documents to a row (`write-statements`
   and `read-docs`), or remove the link; the document itself is never changed.
 - The original file is always kept in Documents, in `Statements/<account name>`, saved on the
@@ -182,8 +185,9 @@ From a saved statement, anyone with `read-statements` can **send it to their own
 Sheet**. "Connect Google Sheets" asks Google for access to their spreadsheets (separately
 from signing in), then they pick or create a spreadsheet and tab. Every row is sent: rows
 whose id isn't in the tab are added (with a header row on an empty tab), and rows already
-there get their `type` cell updated. Nothing else in an existing row is changed, and a blank
-type never replaces one. The connection is held in server memory for about an hour and
+there get their `labels` cell updated (comma-separated; a tab with an older `type` header
+uses that column). Nothing else in an existing row is changed, and blank labels never replace
+any. The connection is held in server memory for about an hour and
 never stored; a restart forgets it.
 
 Google Sheets uses the sign-in OAuth client (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`), so

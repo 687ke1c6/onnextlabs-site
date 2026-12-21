@@ -19,12 +19,12 @@ mod rbac;
 mod statement_accounts;
 mod statement_exclusions;
 mod statement_filters;
+mod statement_labels;
 mod statement_pdf;
 mod statement_rows;
 mod statement_splits;
 mod statement_summary;
 mod statement_templates;
-mod statement_types;
 mod statements;
 mod statements_google;
 mod storage;
@@ -351,7 +351,7 @@ async fn main() {
         .merge(documents::routes(max_upload_bytes))
         .merge(statements::routes(max_upload_bytes))
         .merge(statements_google::routes())
-        .merge(statement_types::routes())
+        .merge(statement_labels::routes())
         .merge(statement_rows::routes())
         .merge(statement_splits::routes())
         .merge(statement_filters::routes())

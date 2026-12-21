@@ -1,18 +1,18 @@
 //! Bank statements, per organisation (`/portal/<org>/statements`).
 //!
-//! A statement file is parsed by `statements-core` (format detection, row ids, type rules) and
+//! A statement file is parsed by `statements-core` (format detection, row ids, label rules) and
 //! saved as an *upload*. Its rows are stored once per `(account, row id)` and linked to every
 //! upload that contained them, so saving a statement again (or the same rows in another format)
-//! updates rows instead of duplicating them. A save never blanks a type: when no rule matches,
-//! the stored type is kept. Lines the account's upload exclusions match (`statement_exclusions`)
+//! updates rows instead of duplicating them. A save only ever adds labels: every rule that matches
+//! a row adds its label, and labels a row already has stay. Lines the account's upload exclusions match (`statement_exclusions`)
 //! are left out: the preview lists them, and saving never stores them.
 //!
 //! The row id (`txn_id`) is a hash of the date, amount, normalised description and occurrence
 //! (statements-core `id.rs`): it's also what the Google Sheets copy is keyed on
 //! (`statements_google`).
 //!
-//! API: list and view uploads, view type rules (`read-statements`); preview, save and delete
-//! uploads, edit type rules (`write-statements`). Saving a copy to Documents also needs
+//! API: list and view uploads, view label rules (`read-statements`); preview, save and delete
+//! uploads, edit label rules (`write-statements`). Saving a copy to Documents also needs
 //! `write-docs`.
 
 use crate::db::Db;
@@ -34,8 +34,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use statements_core::{
-    categories::{categorise, CategoryRule},
     id::{amount_cents, format_cents},
+    labels::{self, label, rule_labels, LabelRule},
     row::applied_month,
     statement::{self, Format, IdCheck, Statement, Transaction},
 };
@@ -50,6 +50,7 @@ use crate::{
     orgs::Org,
     params,
     rbac::{self, Permission},
+    statement_labels::{self, labels_json, labels_of_t, LABELS_OF_T},
     AppState,
 };
 
@@ -159,17 +160,17 @@ struct UploadForm {
     bytes: Bytes,
     /// `account`: the account (id) the statement is for.
     account: Option<i64>,
-    /// `types`: JSON `{"<row id>": "TYPE" | null}`, the types picked in the preview.
-    types: Option<String>,
+    /// `labels`: JSON `{"<row id>": ["LABEL", …]}`, rows whose labels were changed in the preview.
+    labels: Option<String>,
 }
 
-/// Types picked by hand in the preview, by row id: a type, or `None` to clear it.
-type Picks = HashMap<i64, Option<String>>;
+/// Labels set in the preview, by row id: the row's labels from now on (names on the list).
+type Picks = HashMap<i64, Vec<String>>;
 
-/// Multipart fields: `file` and `account` (required), `types` (optional, see `UploadForm`).
+/// Multipart fields: `file` and `account` (required), `labels` (optional, see `UploadForm`).
 async fn read_form(mut multipart: Multipart, max_bytes: u64) -> Result<UploadForm, Response> {
     let mut file = None;
-    let mut types = None;
+    let mut labels = None;
     let mut account = None;
     while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
         match field.name() {
@@ -178,7 +179,7 @@ async fn read_form(mut multipart: Multipart, max_bytes: u64) -> Result<UploadFor
                 let bytes = field.bytes().await.map_err(multipart_error)?;
                 file = Some((name, bytes));
             }
-            Some("types") => types = Some(field.text().await.map_err(multipart_error)?),
+            Some("labels") => labels = Some(field.text().await.map_err(multipart_error)?),
             Some("account") => {
                 let text = field.text().await.map_err(multipart_error)?;
                 account = Some(
@@ -208,11 +209,11 @@ async fn read_form(mut multipart: Multipart, max_bytes: u64) -> Result<UploadFor
         filename,
         bytes,
         account,
-        types,
+        labels,
     })
 }
 
-/// The preview's picks, checked: ids must be rows of this statement, and types must be on the
+/// The preview's picks, checked: ids must be rows of this statement, and labels must be on the
 /// org's list (stored with the list's spelling).
 async fn read_picks(
     db: &Db,
@@ -223,45 +224,36 @@ async fn read_picks(
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
         return Ok(Picks::new());
     };
-    let wanted: HashMap<String, Option<String>> = serde_json::from_str(raw)
-        .map_err(|_| bad_request("The chosen categories couldn't be read."))?;
+    let wanted: HashMap<String, Vec<String>> = serde_json::from_str(raw)
+        .map_err(|_| bad_request("The chosen labels couldn't be read."))?;
     let ids: HashSet<i64> = st.transactions.iter().map(|t| t.id).collect();
     let mut picks = Picks::new();
-    for (key, name) in wanted {
+    for (key, names) in wanted {
         let id: i64 = key
             .parse()
             .ok()
             .filter(|id| ids.contains(id))
             .ok_or_else(|| {
-                bad_request("A chosen category is for a row that isn't in this statement.")
+                bad_request("Chosen labels are for a row that isn't in this statement.")
             })?;
-        let name = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-            None => None,
-            Some(n) => Some(
-                crate::statement_types::canonical_name(db, org_id, n)
-                    .await
-                    .map_err(db_error)?
-                    .ok_or_else(|| bad_request(&format!("{n:?} isn't on the categories list.")))?,
-            ),
-        };
-        picks.insert(id, name);
+        picks.insert(
+            id,
+            statement_labels::canonical_names(db, org_id, &names).await?,
+        );
     }
     Ok(picks)
 }
 
-/// Types the file itself gives, by row id (`googlesheet_csv`'s `type` column), as written.
-type FileTypes = HashMap<i64, String>;
-
 /// Detects the format, parses, assigns the row ids, takes out the lines `exclusions` match
-/// (returned, in file order) and applies the type rules. Rules only fill rows the file didn't
-/// give a type; those are returned separately, as they're saved as hand-set.
+/// (returned, in file order) and adds the rules' labels to each row, after any the file gives
+/// (`googlesheet_csv`'s `labels` column).
 ///
 /// Row ids are assigned before excluding, so a line's id never depends on what's excluded.
 fn parse_statement(
     bytes: &[u8],
-    rules: &[CategoryRule],
+    rules: &[LabelRule],
     exclusions: &[Exclusion],
-) -> Result<(Statement, FileTypes, Vec<Transaction>), Response> {
+) -> Result<(Statement, Vec<Transaction>), Response> {
     let mut statement = statement::parse(bytes).map_err(|e| {
         error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -275,54 +267,49 @@ fn parse_statement(
         ));
     }
     let excluded = take_excluded(&mut statement, exclusions);
-    let file_types = statement
-        .transactions
-        .iter()
-        .filter_map(|t| Some((t.id, t.category.clone()?)))
-        .collect();
-    categorise(rules, &mut statement);
-    Ok((statement, file_types, excluded))
+    label(rules, &mut statement);
+    Ok((statement, excluded))
 }
 
-/// The file's types as they'd be saved: each in the types list's spelling, except on rows whose
-/// stored type is hand-set (that stays, as with any save). With `create`, types not on the list
-/// are added to it; without, they keep the file's spelling. Returns the picks and the types not
-/// on the list (before any were added), sorted.
-async fn file_picks(
+/// Puts every row's labels in the labels list's spelling (each once). With `create`, labels not
+/// on the list (a file's own) are added to it; without, they keep the file's spelling. Returns the
+/// labels that weren't on the list (before any were added), sorted.
+async fn resolve_labels(
     db: &Db,
     org_id: i64,
-    file_types: &FileTypes,
-    stored: &HashMap<i64, (Option<String>, bool)>,
+    st: &mut Statement,
     create: bool,
-) -> Result<(HashMap<i64, String>, Vec<String>), Response> {
-    let mut names: HashMap<&str, String> = HashMap::new();
-    let mut new_types = BTreeSet::new();
-    for raw in file_types.values() {
-        if names.contains_key(raw.as_str()) {
+) -> Result<Vec<String>, Response> {
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut new_labels = BTreeSet::new();
+    for raw in st.transactions.iter().flat_map(|t| &t.labels) {
+        if names.contains_key(raw) {
             continue;
         }
-        let name = match crate::statement_types::canonical_name(db, org_id, raw)
+        let name = match statement_labels::canonical_name(db, org_id, raw)
             .await
             .map_err(db_error)?
         {
             Some(name) => name,
             None => {
-                new_types.insert(raw.trim().to_string());
+                new_labels.insert(raw.trim().to_string());
                 if create {
-                    crate::statement_types::ensure_type(db, org_id, raw).await?
+                    statement_labels::ensure_label(db, org_id, raw).await?
                 } else {
                     raw.trim().to_string()
                 }
             }
         };
-        names.insert(raw, name);
+        names.insert(raw.clone(), name);
     }
-    let picks = file_types
-        .iter()
-        .filter(|(id, _)| !stored.get(id).is_some_and(|(_, manual)| *manual))
-        .map(|(id, raw)| (*id, names[raw.as_str()].clone()))
-        .collect();
-    Ok((picks, new_types.into_iter().collect()))
+    for t in &mut st.transactions {
+        let mut resolved = Vec::new();
+        for raw in &t.labels {
+            labels::add(&mut resolved, &names[raw]);
+        }
+        t.labels = resolved;
+    }
+    Ok(new_labels.into_iter().collect())
 }
 
 /// The file's name without any directory part or control characters, shortened.
@@ -391,8 +378,8 @@ struct Preview {
     last_date: Option<String>,
     /// Rows that will be saved (the file's, less the excluded ones).
     rows: usize,
-    /// Rows a type rule matched.
-    typed: usize,
+    /// Rows that will have at least one label.
+    labelled: usize,
     /// Rows not stored yet, and rows already stored (they'll be updated).
     new: usize,
     existing: usize,
@@ -402,8 +389,8 @@ struct Preview {
     /// Formats that state their rows' ids (`googlesheet_csv`): how they compare with the ids
     /// computed from the rows.
     id_check: Option<IdCheck>,
-    /// Types the file gives that aren't on the org's list yet; saving adds them.
-    new_types: Vec<String>,
+    /// Labels the file gives that aren't on the org's list yet; saving adds them.
+    new_labels: Vec<String>,
     /// Where the copy of the file goes in Documents...
     documents_folder: String,
     /// ...unless this exact file is already there, in which case that one is used.
@@ -434,12 +421,9 @@ struct PreviewRow {
     amount_cents: i64,
     description: String,
     currency: String,
-    /// The type the row will have once saved: a stored hand-set type stays; otherwise the
-    /// rules' type, or the stored one when no rule matches (a blank never replaces a type).
-    #[serde(rename = "type")]
-    category: Option<String>,
-    /// That type is hand-set (saving won't change it).
-    type_manual: bool,
+    /// The labels the row will have once saved: those it has now (when already stored), and those
+    /// the file and the rules add.
+    labels: Vec<String>,
     /// Already stored for this org and account.
     stored: bool,
     effective_date: Option<String>,
@@ -457,10 +441,9 @@ async fn preview(
     let account = target_account(&state.db, org.id, &form).await?;
     let rules = account_rules(&state.db, account.id).await?;
     let exclusions = account_exclusions(&state.db, account.id).await?;
-    let (st, file_types, excluded) = parse_statement(&form.bytes, &rules, &exclusions)?;
-    let stored = stored_types(&state.db, account.id).await?;
-    let (file_picks, new_types) =
-        file_picks(&state.db, org.id, &file_types, &stored, false).await?;
+    let (mut st, excluded) = parse_statement(&form.bytes, &rules, &exclusions)?;
+    let new_labels = resolve_labels(&state.db, org.id, &mut st, false).await?;
+    let stored = stored_labels(&state.db, account.id).await?;
     let stated = stated_account(&st);
     let account_check = check_account(&account, &stated);
     let suggested_account = if matches!(
@@ -472,16 +455,30 @@ async fn preview(
         None
     };
     let txs = &st.transactions;
-    // (type, hand-set) as saving would leave it.
-    let effective = |t: &Transaction| match (stored.get(&t.id), file_picks.get(&t.id)) {
-        (Some((typ, true)), _) => (typ.clone(), true),
-        (_, Some(typ)) => (Some(typ.clone()), true),
-        (Some((typ, false)), None) => (t.category.clone().or_else(|| typ.clone()), false),
-        (None, None) => (t.category.clone(), false),
+    // The labels as saving would leave them: the stored ones, then any the file and rules add.
+    let after = |t: &Transaction| {
+        let mut all = stored.get(&t.id).cloned().unwrap_or_default();
+        for l in &t.labels {
+            labels::add(&mut all, l);
+        }
+        all
     };
     let existing = txs.iter().filter(|t| stored.contains_key(&t.id)).count();
     let sha256 = hex::encode(Sha256::digest(&form.bytes));
     let existing_document = document_with_sha256(&state.db, org.id, &sha256).await?;
+    let transactions: Vec<PreviewRow> = txs
+        .iter()
+        .map(|t| PreviewRow {
+            txn_id: t.id,
+            date: t.date.clone(),
+            amount_cents: cents_of(t),
+            description: t.description.clone(),
+            currency: t.currency.clone(),
+            labels: after(t),
+            stored: stored.contains_key(&t.id),
+            effective_date: t.effective_date.clone(),
+        })
+        .collect();
     Ok(Json(Preview {
         filename: form.filename,
         format: st.format.id(),
@@ -491,26 +488,10 @@ async fn preview(
         first_date: txs.iter().chain(&excluded).map(|t| &t.date).min().cloned(),
         last_date: txs.iter().chain(&excluded).map(|t| &t.date).max().cloned(),
         rows: txs.len(),
-        typed: txs.iter().filter(|t| effective(t).0.is_some()).count(),
+        labelled: transactions.iter().filter(|r| !r.labels.is_empty()).count(),
         new: txs.len() - existing,
         existing,
-        transactions: txs
-            .iter()
-            .map(|t| {
-                let (category, type_manual) = effective(t);
-                PreviewRow {
-                    txn_id: t.id,
-                    date: t.date.clone(),
-                    amount_cents: cents_of(t),
-                    description: t.description.clone(),
-                    currency: t.currency.clone(),
-                    category,
-                    type_manual,
-                    stored: stored.contains_key(&t.id),
-                    effective_date: t.effective_date.clone(),
-                }
-            })
-            .collect(),
+        transactions,
         excluded: excluded
             .iter()
             .map(|t| ExcludedRow {
@@ -523,7 +504,7 @@ async fn preview(
             })
             .collect(),
         id_check: st.id_check.clone(),
-        new_types,
+        new_labels,
         documents_folder: statement_folder(&account.name),
         existing_document,
         account,
@@ -532,22 +513,25 @@ async fn preview(
     }))
 }
 
-/// The rows already stored in this account: row id -> (type, hand-set).
-async fn stored_types(
-    db: &Db,
-    account_id: i64,
-) -> Result<HashMap<i64, (Option<String>, bool)>, Response> {
-    let rows: Vec<(i64, Option<String>, bool)> = db::query_as(
-        "SELECT txn_id, type, type_manual FROM statement_transactions WHERE account_id = ?",
-    )
+/// The rows already stored in this account: row id -> its labels (stored rows without labels
+/// have an empty list).
+async fn stored_labels(db: &Db, account_id: i64) -> Result<HashMap<i64, Vec<String>>, Response> {
+    #[derive(Deserialize)]
+    struct Row {
+        txn_id: i64,
+        #[serde(deserialize_with = "labels_json")]
+        labels: Vec<String>,
+    }
+    let rows: Vec<Row> = db::query_as(concat!(
+        "SELECT t.txn_id, ",
+        labels_of_t!(),
+        " AS labels FROM statement_transactions t WHERE t.account_id = ?"
+    ))
     .bind(account_id)
     .fetch_all(db)
     .await
     .map_err(db_error)?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, typ, manual)| (id, (typ, manual)))
-        .collect())
+    Ok(rows.into_iter().map(|r| (r.txn_id, r.labels)).collect())
 }
 
 // ---- save ----
@@ -567,15 +551,16 @@ async fn save(
     let account = target_account(&state.db, org.id, &form).await?;
     let rules = account_rules(&state.db, account.id).await?;
     let exclusions = account_exclusions(&state.db, account.id).await?;
-    let (st, file_types, excluded) = parse_statement(&form.bytes, &rules, &exclusions)?;
+    let (mut st, excluded) = parse_statement(&form.bytes, &rules, &exclusions)?;
     if st.transactions.is_empty() {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Every line of this statement is excluded by the bank account's upload exclusions, so there's nothing to save.",
         ));
     }
-    let user_picks = read_picks(&state.db, org.id, form.types.as_deref(), &st).await?;
-    let picks = save_picks(&state.db, org.id, account.id, &file_types, user_picks).await?;
+    // The file's new labels join the list first, so the preview can pick them too.
+    resolve_labels(&state.db, org.id, &mut st, true).await?;
+    let picks = read_picks(&state.db, org.id, form.labels.as_deref(), &st).await?;
     let sha256 = hex::encode(Sha256::digest(&form.bytes));
 
     // The file first: storage is the likelier failure, and nothing is in the database yet.
@@ -633,25 +618,6 @@ async fn save(
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
-/// The types a save stores as hand-set: the file's own (added to the list if missing; a stored
-/// hand-set type stays), then the ones picked in the preview, which win.
-async fn save_picks(
-    db: &Db,
-    org_id: i64,
-    account_id: i64,
-    file_types: &FileTypes,
-    user_picks: Picks,
-) -> Result<Picks, Response> {
-    let stored = stored_types(db, account_id).await?;
-    let (file_picks, _) = file_picks(db, org_id, file_types, &stored, true).await?;
-    let mut picks: Picks = file_picks
-        .into_iter()
-        .map(|(id, t)| (id, Some(t)))
-        .collect();
-    picks.extend(user_picks);
-    Ok(picks)
-}
-
 /// Tests: the account whose identifier is `stated` (created if needed; '' = "No account
 /// stated", with no identifier), as the migration does for existing data.
 #[cfg(test)]
@@ -675,7 +641,8 @@ async fn test_account(db: &Db, org_id: i64, stated: &str) -> i64 {
         .unwrap()
 }
 
-/// `store_with` with no types picked by hand, into the account whose identifier is the
+/// `store_with` with no labels picked in a preview, after putting the statement's labels on the
+/// list (as a save does), into the account whose identifier is the
 /// statement's stated number (created if needed, as the migration did).
 #[cfg(test)]
 async fn store(
@@ -688,6 +655,11 @@ async fn store(
     document_id: Option<i64>,
 ) -> db::Result<i64> {
     let account = test_account(db, org.id, &stated_account(st)).await;
+    let mut st = st.clone();
+    resolve_labels(db, org.id, &mut st, true)
+        .await
+        .map_err(|_| ())
+        .expect("labels resolve");
     store_with(
         db,
         org,
@@ -695,7 +667,7 @@ async fn store(
         user_id,
         filename,
         sha256,
-        st,
+        &st,
         document_id,
         &Picks::new(),
     )
@@ -709,9 +681,9 @@ async fn store(
 /// changes the description text of a row already saved (see `keep_text`). A row stays
 /// hand-added (deletable) only while no statement that isn't hand-added contains it.
 ///
-/// Types: a type picked in the preview (`picks`) is stored as hand-set; clearing one there
-/// stores the row blank and not hand-set. Otherwise a stored hand-set type is kept, and a
-/// blank from the rules never replaces a type.
+/// Labels: a row whose labels were set in the preview (`picks`) gets exactly those. Every other
+/// row keeps the labels it has and gains the statement's (the file's own and the rules'; names on
+/// the list, see `resolve_labels`): a save only ever adds labels.
 #[allow(clippy::too_many_arguments)]
 async fn store_with(
     db: &Db,
@@ -761,67 +733,59 @@ async fn store_with(
     );
 
     for (position, t) in st.transactions.iter().enumerate() {
-        match picks.get(&t.id) {
-            // Picked in the preview: stored as hand-set (or blank and not hand-set).
-            Some(chosen) => batch.push(
-                "INSERT INTO statement_transactions
-                     (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
-                      type_manual, effective_date, occurrence, hand_added)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (account_id, txn_id) DO UPDATE SET
-                     date = excluded.date,
-                     description = CASE WHEN ? THEN description ELSE excluded.description END,
-                     currency = excluded.currency,
-                     type = excluded.type, type_manual = excluded.type_manual,
-                     effective_date = coalesce(excluded.effective_date, effective_date),
-                     hand_added = min(hand_added, excluded.hand_added),
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                params![
-                    org.id,
-                    account_id,
-                    t.id,
-                    &t.date,
-                    cents_of(t),
-                    &t.description,
-                    &t.currency,
-                    chosen.clone(),
-                    chosen.is_some(),
-                    t.effective_date.clone(),
-                    t.occurrence,
-                    t.hand_added,
-                    keep_text,
-                ],
-            ),
-            // From the rules: a hand-set type is never changed, and a blank never replaces one.
-            None => batch.push(
-                "INSERT INTO statement_transactions
-                     (org_id, account_id, txn_id, date, amount_cents, description, currency, type,
-                      type_manual, effective_date, occurrence, hand_added)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-                 ON CONFLICT (account_id, txn_id) DO UPDATE SET
-                     date = excluded.date,
-                     description = CASE WHEN ? THEN description ELSE excluded.description END,
-                     currency = excluded.currency,
-                     type = CASE WHEN type_manual = 1 THEN type ELSE coalesce(excluded.type, type) END,
-                     effective_date = coalesce(excluded.effective_date, effective_date),
-                     hand_added = min(hand_added, excluded.hand_added),
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                params![
-                    org.id,
-                    account_id,
-                    t.id,
-                    &t.date,
-                    cents_of(t),
-                    &t.description,
-                    &t.currency,
-                    t.category.clone(),
-                    t.effective_date.clone(),
-                    t.occurrence,
-                    t.hand_added,
-                    keep_text,
-                ],
-            ),
+        batch.push(
+            "INSERT INTO statement_transactions
+                 (org_id, account_id, txn_id, date, amount_cents, description, currency,
+                  effective_date, occurrence, hand_added)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (account_id, txn_id) DO UPDATE SET
+                 date = excluded.date,
+                 description = CASE WHEN ? THEN description ELSE excluded.description END,
+                 currency = excluded.currency,
+                 effective_date = coalesce(excluded.effective_date, effective_date),
+                 hand_added = min(hand_added, excluded.hand_added),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            params![
+                org.id,
+                account_id,
+                t.id,
+                &t.date,
+                cents_of(t),
+                &t.description,
+                &t.currency,
+                t.effective_date.clone(),
+                t.occurrence,
+                t.hand_added,
+                keep_text,
+            ],
+        );
+        let labels = match picks.get(&t.id) {
+            // Set in the preview: exactly those.
+            Some(chosen) => {
+                batch.push(
+                    "DELETE FROM statement_transaction_labels WHERE transaction_id =
+                         (SELECT id FROM statement_transactions WHERE account_id = ? AND txn_id = ?)",
+                    params![account_id, t.id],
+                );
+                chosen
+            }
+            // Otherwise added to any it has.
+            None => &t.labels,
         };
+        if !labels.is_empty() {
+            batch.push(
+                "INSERT OR IGNORE INTO statement_transaction_labels (transaction_id, label_id)
+                 SELECT t.id, l.id FROM statement_transactions t
+                 JOIN statement_labels l ON l.org_id = t.org_id
+                 JOIN json_each(?) j ON l.name = j.value
+                 WHERE t.account_id = ? AND t.txn_id = ?",
+                params![
+                    serde_json::to_string(labels).expect("names serialise"),
+                    account_id,
+                    t.id,
+                ],
+            );
+        }
         // The upload is the newest (AUTOINCREMENT, and a batch is the only writer while it
         // runs). OR IGNORE: two rows of one file with the same id (on different days) share a
         // row.
@@ -898,8 +862,8 @@ pub struct StoredTransaction {
     pub amount_cents: i64,
     pub description: String,
     pub currency: String,
-    #[serde(rename = "type")]
-    pub category: Option<String>,
+    #[serde(deserialize_with = "labels_json")]
+    pub labels: Vec<String>,
     pub effective_date: Option<String>,
     pub occurrence: u32,
     /// A split row: the original row's `txn_id`.
@@ -986,13 +950,15 @@ pub async fn upload_detail(db: &Db, org_id: i64, id: i64) -> Result<UploadDetail
         .await
         .map_err(db_error)?
         .ok_or_else(|| not_found("Statement not found."))?;
-    let transactions = db::query_as(
-        "SELECT t.txn_id, t.date, t.amount_cents, t.description, t.currency, t.type, t.effective_date,
-                t.occurrence, t.split_of
+    let transactions = db::query_as(concat!(
+        "SELECT t.txn_id, t.date, t.amount_cents, t.description, t.currency, t.effective_date,
+                t.occurrence, t.split_of, ",
+        labels_of_t!(),
+        " AS labels
          FROM statement_upload_transactions l
          JOIN statement_transactions t ON t.id = l.transaction_id
-         WHERE l.upload_id = ? ORDER BY l.position",
-    )
+         WHERE l.upload_id = ? ORDER BY l.position"
+    ))
     .bind(id)
     .fetch_all(db)
     .await
@@ -1010,13 +976,15 @@ pub async fn split_rows_of(
     account_id: i64,
     parents: &[i64],
 ) -> db::Result<Vec<StoredTransaction>> {
-    db::query_as(
-        "SELECT txn_id, date, amount_cents, description, currency, type, effective_date, occurrence,
-                split_of
-         FROM statement_transactions
-         WHERE account_id = ? AND split_of IN (SELECT value FROM json_each(?))
-         ORDER BY split_of, id",
-    )
+    db::query_as(concat!(
+        "SELECT t.txn_id, t.date, t.amount_cents, t.description, t.currency, t.effective_date,
+                t.occurrence, t.split_of, ",
+        labels_of_t!(),
+        " AS labels
+         FROM statement_transactions t
+         WHERE t.account_id = ? AND t.split_of IN (SELECT value FROM json_each(?))
+         ORDER BY t.split_of, t.id"
+    ))
     .bind(account_id)
     .bind(serde_json::to_string(parents).expect("ids serialise"))
     .fetch_all(db)
@@ -1038,10 +1006,8 @@ struct OrgTransaction {
     amount_cents: i64,
     description: String,
     currency: String,
-    #[serde(rename = "type")]
-    category: Option<String>,
-    /// The type was picked by hand: saving a statement won't change it.
-    type_manual: bool,
+    #[serde(deserialize_with = "labels_json")]
+    labels: Vec<String>,
     effective_date: Option<String>,
     /// A split row: the original row's `txn_id`.
     split_of: Option<i64>,
@@ -1138,8 +1104,8 @@ async fn org_transactions_where(
              FROM statement_transactions t JOIN statement_accounts a ON a.id = t.account_id
              WHERE t.org_id = ?1 AND (?2 IS NULL OR t.account_id = ?2)
          )
-         SELECT t.id, t.txn_id, t.account_id, t.date, t.amount_cents, t.description, t.currency, t.type,
-                t.type_manual, t.effective_date, t.split_of, t.hand_added,
+         SELECT t.id, t.txn_id, t.account_id, t.date, t.amount_cents, t.description, t.currency,
+                {labels} AS labels, t.effective_date, t.split_of, t.hand_added,
                 (SELECT count(*) FROM statement_transactions s
                  WHERE s.account_id = t.account_id AND s.split_of = t.txn_id) AS split_rows,
                 (SELECT count(*) FROM statement_transaction_documents d WHERE d.transaction_id = t.id)
@@ -1152,7 +1118,8 @@ async fn org_transactions_where(
              WHERE l.transaction_id = t.id)
          WHERE {}
          ORDER BY t.date DESC, t.id DESC",
-        filter.map_or_else(|| "1".to_string(), |f| f.numbered_from(3))
+        filter.map_or_else(|| "1".to_string(), |f| f.numbered_from(3)),
+        labels = LABELS_OF_T,
     )))
     .bind(org_id)
     .bind(account);
@@ -1263,14 +1230,13 @@ async fn delete_upload(db: &Db, org_id: i64, id: i64) -> db::Result<Option<u64>>
     Ok((results[upload].rows_affected > 0).then_some(results[rows].rows_affected))
 }
 
-// ---- type rules ----
+// ---- label rules ----
 
-/// A type rule as the API and the database hold it: `contains` as typed (matching ignores
+/// A label rule as the API and the database hold it: `contains` as typed (matching ignores
 /// case). Rules belong to an account.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RuleJson {
-    #[serde(rename = "type")]
-    pub category: String,
+    pub label: String,
     pub contains: Vec<String>,
     #[serde(default)]
     pub min_amount: Option<f64>,
@@ -1279,9 +1245,9 @@ pub struct RuleJson {
 }
 
 impl RuleJson {
-    fn to_rule(&self) -> Result<CategoryRule, String> {
-        if self.category.chars().count() > MAX_RULE_TEXT_CHARS {
-            return Err("the category is too long".into());
+    fn to_rule(&self) -> Result<LabelRule, String> {
+        if self.label.chars().count() > MAX_RULE_TEXT_CHARS {
+            return Err("the label is too long".into());
         }
         if self.contains.len() > MAX_NEEDLES_PER_RULE {
             return Err(format!("at most {MAX_NEEDLES_PER_RULE} texts to look for"));
@@ -1293,8 +1259,8 @@ impl RuleJson {
         {
             return Err("a text to look for is too long".into());
         }
-        CategoryRule::new(
-            &self.category,
+        LabelRule::new(
+            &self.label,
             &self.contains,
             self.min_amount,
             self.max_amount,
@@ -1305,7 +1271,7 @@ impl RuleJson {
 }
 
 /// Checked rules, or a 400 naming the first bad one.
-fn validate_rules(rules: &[RuleJson]) -> Result<Vec<CategoryRule>, Response> {
+fn validate_rules(rules: &[RuleJson]) -> Result<Vec<LabelRule>, Response> {
     if rules.len() > MAX_RULES {
         return Err(bad_request(&format!("At most {MAX_RULES} rules.")));
     }
@@ -1321,8 +1287,7 @@ fn validate_rules(rules: &[RuleJson]) -> Result<Vec<CategoryRule>, Response> {
 
 #[derive(Deserialize)]
 struct RuleRow {
-    #[serde(rename = "type")]
-    category: String,
+    label: String,
     contains: String,
     min_amount: Option<f64>,
     max_amount: Option<f64>,
@@ -1330,7 +1295,7 @@ struct RuleRow {
 
 async fn load_rules(db: &Db, account_id: i64) -> Result<Vec<RuleJson>, Response> {
     let rows: Vec<RuleRow> = db::query_as(
-        "SELECT type, contains, min_amount, max_amount FROM statement_type_rules
+        "SELECT label, contains, min_amount, max_amount FROM statement_label_rules
          WHERE account_id = ? ORDER BY position, id",
     )
     .bind(account_id)
@@ -1340,7 +1305,7 @@ async fn load_rules(db: &Db, account_id: i64) -> Result<Vec<RuleJson>, Response>
     Ok(rows
         .into_iter()
         .map(|r| RuleJson {
-            category: r.category,
+            label: r.label,
             contains: serde_json::from_str(&r.contains).unwrap_or_default(),
             min_amount: r.min_amount,
             max_amount: r.max_amount,
@@ -1350,7 +1315,7 @@ async fn load_rules(db: &Db, account_id: i64) -> Result<Vec<RuleJson>, Response>
 
 /// The account's rules, ready to apply. Stored rules were checked when saved; any that no
 /// longer pass are skipped.
-pub async fn account_rules(db: &Db, account_id: i64) -> Result<Vec<CategoryRule>, Response> {
+pub async fn account_rules(db: &Db, account_id: i64) -> Result<Vec<LabelRule>, Response> {
     Ok(load_rules(db, account_id)
         .await?
         .iter()
@@ -1358,7 +1323,7 @@ pub async fn account_rules(db: &Db, account_id: i64) -> Result<Vec<CategoryRule>
         .filter_map(|(i, r)| match r.to_rule() {
             Ok(rule) => Some(rule),
             Err(e) => {
-                tracing::warn!(account_id, rule = i + 1, error = %e, "skipping invalid type rule");
+                tracing::warn!(account_id, rule = i + 1, error = %e, "skipping invalid label rule");
                 None
             }
         })
@@ -1400,32 +1365,32 @@ async fn put_rules(
     validate_rules(&body.rules)?;
     let mut body = body;
     for (i, r) in body.rules.iter_mut().enumerate() {
-        r.category = crate::statement_types::canonical_name(&state.db, org.id, &r.category)
+        r.label = statement_labels::canonical_name(&state.db, org.id, &r.label)
             .await
             .map_err(db_error)?
             .ok_or_else(|| {
                 bad_request(&format!(
-                    "Rule {}: {:?} isn't on the categories list. Add it first.",
+                    "Rule {}: {:?} isn't on the labels list. Add it first.",
                     i + 1,
-                    r.category.trim()
+                    r.label.trim()
                 ))
             })?;
     }
     let mut batch = db::Batch::new();
     batch.push(
-        "DELETE FROM statement_type_rules WHERE account_id = ?",
+        "DELETE FROM statement_label_rules WHERE account_id = ?",
         params![account_id],
     );
     for (position, r) in body.rules.iter().enumerate() {
         batch.push(
-            "INSERT INTO statement_type_rules
-                 (org_id, account_id, position, type, contains, min_amount, max_amount)
+            "INSERT INTO statement_label_rules
+                 (org_id, account_id, position, label, contains, min_amount, max_amount)
              VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![
                 org.id,
                 account_id,
                 position,
-                r.category.trim(),
+                r.label.trim(),
                 serde_json::to_string(&r.contains).unwrap_or_else(|_| "[]".into()),
                 r.min_amount,
                 r.max_amount,
@@ -1433,7 +1398,7 @@ async fn put_rules(
         );
     }
     db::run(&state.db, batch).await.map_err(db_error)?;
-    tracing::info!(org = %org.slug, account = account_id, rules = body.rules.len(), user = user.id, "type rules saved");
+    tracing::info!(org = %org.slug, account = account_id, rules = body.rules.len(), user = user.id, "label rules saved");
     Ok(Json(RulesResponse {
         rules: load_rules(&state.db, account_id).await?,
     }))
@@ -1448,20 +1413,19 @@ struct ApplyScope {
     rule: Option<usize>,
 }
 
-/// A stored row whose type the saved rules would change.
+/// A stored row the saved rules would add labels to.
 #[derive(Serialize, Debug, PartialEq)]
-struct TypeChange {
+struct LabelChange {
     /// The row's own id.
     id: i64,
     date: String,
     description: String,
     amount_cents: i64,
     currency: String,
-    /// Its type now, and the type the rule gives it.
-    from: Option<String>,
-    to: String,
-    /// 0-based index of the rule that matches it first.
-    rule: usize,
+    /// Its labels now.
+    labels: Vec<String>,
+    /// The labels the rules would add (ones it doesn't have), in rule order.
+    add: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1471,46 +1435,45 @@ struct StoredRow {
     description: String,
     amount_cents: i64,
     currency: String,
-    #[serde(rename = "type")]
-    category: Option<String>,
-    type_manual: bool,
+    #[serde(deserialize_with = "labels_json")]
+    labels: Vec<String>,
 }
 
-/// The rows in the account the saved rules would retype, as saving a statement would:
-/// the first matching rule wins, a hand-set type is never changed, and a row no rule
-/// matches keeps its type. With `only`, just the rows that rule is the first match for.
-async fn type_changes(
+/// The rows in the account the saved rules would add labels to, as saving a statement would:
+/// every matching rule adds its label, and labels are only ever added. With `only`, just that
+/// rule's label.
+async fn label_changes(
     db: &Db,
     account_id: i64,
     only: Option<usize>,
-) -> Result<Vec<TypeChange>, Response> {
-    let rules = account_rules(db, account_id).await?;
-    if only.is_some_and(|i| i >= rules.len()) {
-        return Err(bad_request(
-            "That rule isn't saved. Save the rules and try again.",
-        ));
+) -> Result<Vec<LabelChange>, Response> {
+    let mut rules = account_rules(db, account_id).await?;
+    if let Some(i) = only {
+        if i >= rules.len() {
+            return Err(bad_request(
+                "That rule isn't saved. Save the rules and try again.",
+            ));
+        }
+        rules = vec![rules.swap_remove(i)];
     }
-    let rows: Vec<StoredRow> = db::query_as(
-        "SELECT id, date, description, amount_cents, currency, type, type_manual
-         FROM statement_transactions WHERE account_id = ? AND type_manual = 0
-         ORDER BY date DESC, id DESC",
-    )
+    let rows: Vec<StoredRow> = db::query_as(concat!(
+        "SELECT t.id, t.date, t.description, t.amount_cents, t.currency, ",
+        labels_of_t!(),
+        " AS labels
+         FROM statement_transactions t WHERE t.account_id = ?
+         ORDER BY t.date DESC, t.id DESC"
+    ))
     .bind(account_id)
     .fetch_all(db)
     .await
     .map_err(db_error)?;
-    Ok(changes_for(&rules, rows, only))
+    Ok(changes_for(&rules, rows))
 }
 
-fn changes_for(
-    rules: &[CategoryRule],
-    rows: Vec<StoredRow>,
-    only: Option<usize>,
-) -> Vec<TypeChange> {
+fn changes_for(rules: &[LabelRule], rows: Vec<StoredRow>) -> Vec<LabelChange> {
     // Rules aren't limited by format any more; any format matches the same way.
     let format = Format::ALL[0];
     rows.into_iter()
-        .filter(|r| !r.type_manual)
         .filter_map(|r| {
             let t = Transaction {
                 id: 0,
@@ -1519,24 +1482,22 @@ fn changes_for(
                 description: r.description,
                 amount: format_cents(r.amount_cents),
                 currency: r.currency,
-                category: None,
+                labels: Vec::new(),
                 effective_date: None,
                 hand_added: false,
             };
-            let rule = rules.iter().position(|rule| rule.matches(&t, format))?;
-            if only.is_some_and(|i| i != rule) {
-                return None;
-            }
-            let to = rules[rule].category.clone();
-            (r.category.as_deref() != Some(to.as_str())).then_some(TypeChange {
+            let add: Vec<String> = rule_labels(rules, &t, format)
+                .into_iter()
+                .filter(|l| !r.labels.iter().any(|have| labels::same(have, l)))
+                .collect();
+            (!add.is_empty()).then_some(LabelChange {
                 id: r.id,
                 date: t.date,
                 description: t.description,
                 amount_cents: r.amount_cents,
                 currency: t.currency,
-                from: r.category,
-                to,
-                rule,
+                labels: r.labels,
+                add,
             })
         })
         .collect()
@@ -1544,11 +1505,11 @@ fn changes_for(
 
 #[derive(Serialize)]
 struct ApplyPreview {
-    changes: Vec<TypeChange>,
+    changes: Vec<LabelChange>,
 }
 
 /// POST /api/orgs/{org}/statement-accounts/{id}/rules/apply/preview — the stored rows the
-/// saved rules (or one of them, `{"rule": i}`) would retype. Changes nothing.
+/// saved rules (or one of them, `{"rule": i}`) would add labels to. Changes nothing.
 async fn apply_preview(
     user: CurrentUser,
     State(state): State<Arc<AppState>>,
@@ -1558,7 +1519,7 @@ async fn apply_preview(
     let org = rbac::authorize(&state.db, &user, &slug, Permission::WriteStatements).await?;
     statement_accounts::find(&state.db, org.id, account_id).await?;
     Ok(Json(ApplyPreview {
-        changes: type_changes(&state.db, account_id, scope.rule).await?,
+        changes: label_changes(&state.db, account_id, scope.rule).await?,
     }))
 }
 
@@ -1566,18 +1527,19 @@ async fn apply_preview(
 struct ApplyBody {
     #[serde(default)]
     rule: Option<usize>,
-    /// The changes the user accepted, row id -> the type they were shown.
-    accepted: HashMap<i64, String>,
+    /// The changes the user accepted, row id -> the labels they were shown would be added.
+    accepted: HashMap<i64, Vec<String>>,
 }
 
 #[derive(Serialize)]
 struct Applied {
+    /// Rows that got at least one label.
     updated: u64,
 }
 
-/// POST /api/orgs/{org}/statement-accounts/{id}/rules/apply — retype the accepted rows.
-/// Worked out again first: a row is only changed if the rules still give it the type the
-/// user saw (so rules or rows changed in between can't apply something unseen).
+/// POST /api/orgs/{org}/statement-accounts/{id}/rules/apply — add the accepted labels.
+/// Worked out again first: a label is only added if the rules still add it to that row (so
+/// rules or rows changed in between can't apply something unseen).
 async fn apply_rules(
     user: CurrentUser,
     State(state): State<Arc<AppState>>,
@@ -1587,47 +1549,55 @@ async fn apply_rules(
     let org = rbac::authorize(&state.db, &user, &slug, Permission::WriteStatements).await?;
     statement_accounts::find(&state.db, org.id, account_id).await?;
     let updated = apply_changes(&state.db, account_id, body.rule, &body.accepted).await?;
-    tracing::info!(org = %org.slug, account = account_id, rule = ?body.rule, updated, user = user.id, "type rules applied");
+    tracing::info!(org = %org.slug, account = account_id, rule = ?body.rule, updated, user = user.id, "label rules applied");
     Ok(Json(Applied { updated }))
 }
 
-/// Sets the type of each accepted row the saved rules still give that type; how many changed.
+/// Adds to each accepted row the accepted labels the saved rules still add; how many rows got
+/// at least one.
 async fn apply_changes(
     db: &Db,
     account_id: i64,
     only: Option<usize>,
-    accepted: &HashMap<i64, String>,
+    accepted: &HashMap<i64, Vec<String>>,
 ) -> Result<u64, Response> {
-    let mut by_type: HashMap<String, Vec<i64>> = HashMap::new();
-    for c in type_changes(db, account_id, only).await? {
-        if accepted.get(&c.id) == Some(&c.to) {
-            by_type.entry(c.to).or_default().push(c.id);
-        }
-    }
     let mut batch = db::Batch::new();
-    for (typ, ids) in &by_type {
+    let mut rows = 0;
+    for c in label_changes(db, account_id, only).await? {
+        let Some(shown) = accepted.get(&c.id) else {
+            continue;
+        };
+        let add: Vec<&String> = c
+            .add
+            .iter()
+            .filter(|l| shown.iter().any(|s| labels::same(s, l)))
+            .collect();
+        if add.is_empty() {
+            continue;
+        }
+        rows += 1;
         batch.push(
-            "UPDATE statement_transactions
-             SET type = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE account_id = ? AND type_manual = 0
-               AND id IN (SELECT value FROM json_each(?))",
+            "INSERT OR IGNORE INTO statement_transaction_labels (transaction_id, label_id)
+             SELECT t.id, l.id FROM statement_transactions t
+             JOIN statement_labels l ON l.org_id = t.org_id
+             JOIN json_each(?3) j ON l.name = j.value
+             WHERE t.id = ?1 AND t.account_id = ?2",
             params![
-                typ,
+                c.id,
                 account_id,
-                serde_json::to_string(ids).expect("ids serialise"),
+                serde_json::to_string(&add).expect("names serialise"),
             ],
         );
+        batch.push(
+            "UPDATE statement_transactions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ? AND account_id = ?",
+            params![c.id, account_id],
+        );
     }
-    Ok(if by_type.is_empty() {
-        0
-    } else {
-        db::run(db, batch)
-            .await
-            .map_err(db_error)?
-            .iter()
-            .map(|r| r.rows_affected)
-            .sum()
-    })
+    if rows > 0 {
+        db::run(db, batch).await.map_err(db_error)?;
+    }
+    Ok(rows)
 }
 
 // ---- errors ----
@@ -1703,9 +1673,9 @@ mod tests {
         assert_eq!(display_name(".hidden.csv"), "statement.csv");
     }
 
-    fn rule(category: &str, contains: &[&str]) -> RuleJson {
+    fn rule(label: &str, contains: &[&str]) -> RuleJson {
         RuleJson {
-            category: category.into(),
+            label: label.into(),
             contains: contains.iter().map(|s| s.to_string()).collect(),
             min_amount: None,
             max_amount: None,
@@ -1735,6 +1705,16 @@ mod tests {
         (db, org, user_id)
     }
 
+    /// Puts `names` on the org's labels list.
+    async fn add_labels(db: &Db, org_id: i64, names: &[&str]) {
+        for name in names {
+            statement_labels::ensure_label(db, org_id, name)
+                .await
+                .map_err(|_| ())
+                .unwrap();
+        }
+    }
+
     const SYNTHETIC: &[u8] =
         include_bytes!("../../statements-core/tests/fixtures/sb_csv_synthetic.csv");
 
@@ -1752,7 +1732,7 @@ mod tests {
         )
         .unwrap();
         let rules = vec![crate::statement_exclusions::tests_check(&exclusion)];
-        let (kept, _, excluded) = parse_statement(SYNTHETIC, &[], &rules).unwrap();
+        let (kept, excluded) = parse_statement(SYNTHETIC, &[], &rules).unwrap();
         assert_eq!(excluded.len(), 2);
         assert!(excluded.iter().all(|t| t.description.contains("FEE")));
         assert_eq!(kept.transactions.len() + 2, all.transactions.len());
@@ -1826,22 +1806,34 @@ mod tests {
         assert_eq!(d.transactions.len() as i64, n);
     }
 
+    fn has(labels: &[String], name: &str) -> bool {
+        labels.iter().any(|l| l == name)
+    }
+
     #[tokio::test]
-    async fn rule_types_overwrite_but_blanks_never_do() {
+    async fn rules_only_ever_add_labels() {
         let (db, org, user) = test_db().await;
-        let typed = parsed(&[rule("PAYMENT", &["PAYMENT"])]);
-        let first = store(&db, &org, user, "a.csv", "x", &typed, None)
+        let labelled = parsed(&[rule("PAYMENT", &["PAYMENT"]), rule("BANK", &["PAYMENT"])]);
+        let first = store(&db, &org, user, "a.csv", "x", &labelled, None)
             .await
             .unwrap();
         let before = upload_detail(&db, org.id, first)
             .await
             .unwrap()
             .transactions;
+        // Every matching rule adds its label.
+        let paid: Vec<i64> = before
+            .iter()
+            .filter(|t| has(&t.labels, "PAYMENT"))
+            .map(|t| t.txn_id)
+            .collect();
+        assert!(!paid.is_empty());
         assert!(before
             .iter()
-            .any(|t| t.category.as_deref() == Some("PAYMENT")));
+            .filter(|t| paid.contains(&t.txn_id))
+            .all(|t| t.labels == ["BANK", "PAYMENT"]));
 
-        // No rules: types stay.
+        // No rules: labels stay.
         store(&db, &org, user, "a.csv", "x", &parsed(&[]), None)
             .await
             .unwrap();
@@ -1850,14 +1842,11 @@ mod tests {
             .unwrap()
             .transactions;
         assert_eq!(
-            kept.iter().map(|t| t.category.clone()).collect::<Vec<_>>(),
-            before
-                .iter()
-                .map(|t| t.category.clone())
-                .collect::<Vec<_>>()
+            kept.iter().map(|t| t.labels.clone()).collect::<Vec<_>>(),
+            before.iter().map(|t| t.labels.clone()).collect::<Vec<_>>()
         );
 
-        // A different rule's type replaces it.
+        // Another rule's label is added alongside.
         store(
             &db,
             &org,
@@ -1873,117 +1862,110 @@ mod tests {
             .await
             .unwrap()
             .transactions;
-        assert!(after
-            .iter()
-            .all(|t| t.category.as_deref() != Some("PAYMENT")));
-        assert!(after.iter().any(|t| t.category.as_deref() == Some("PAID")));
+        for t in &after {
+            let want: &[&str] = if paid.contains(&t.txn_id) {
+                &["BANK", "PAID", "PAYMENT"]
+            } else {
+                &[]
+            };
+            assert_eq!(t.labels, want, "{}", t.description);
+        }
     }
 
     #[tokio::test]
-    async fn hand_set_types_survive_saves_and_cleared_ones_are_typed_again() {
+    async fn labels_set_by_hand_stay_and_rules_add_to_them() {
         let (db, org, user) = test_db().await;
-        let typed = parsed(&[rule("PAYMENT", &["PAYMENT"])]);
-        let first = store(&db, &org, user, "a.csv", "x", &typed, None)
+        add_labels(&db, org.id, &["MINE", "ALSO MINE"]).await;
+        let labelled = parsed(&[rule("PAYMENT", &["PAYMENT"])]);
+        store(&db, &org, user, "a.csv", "x", &labelled, None)
             .await
             .unwrap();
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        let paid = rows
-            .iter()
-            .find(|r| r.category.as_deref() == Some("PAYMENT"))
-            .unwrap();
-        let other = rows.iter().find(|r| r.category.is_none()).unwrap();
+        let paid = rows.iter().find(|r| has(&r.labels, "PAYMENT")).unwrap().id;
+        let other = rows.iter().find(|r| r.labels.is_empty()).unwrap().id;
 
-        // By hand: one gets a different type, the other one too.
-        assert!(
-            crate::statement_types::set_type(&db, org.id, paid.id, Some("MINE"))
-                .await
-                .unwrap()
-        );
-        assert!(
-            crate::statement_types::set_type(&db, org.id, other.id, Some("ALSO MINE"))
-                .await
-                .unwrap()
-        );
-        store(&db, &org, user, "a.csv", "x", &typed, None)
+        // By hand: the paid one's rule label is swapped for another; the other gets one.
+        let set = |id, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let db = db.clone();
+            async move {
+                statement_labels::set_labels(&db, org.id, id, &names)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(set(paid, &["MINE"]).await);
+        assert!(set(other, &["ALSO MINE"]).await);
+        store(&db, &org, user, "a.csv", "x", &labelled, None)
             .await
             .unwrap();
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        let by_id = |id| rows.iter().find(|r| r.id == id).unwrap();
-        assert_eq!(by_id(paid.id).category.as_deref(), Some("MINE"));
-        assert!(by_id(paid.id).type_manual);
-        assert_eq!(by_id(other.id).category.as_deref(), Some("ALSO MINE"));
+        let labels_of = |id| rows.iter().find(|r| r.id == id).unwrap().labels.clone();
+        // Hand-set labels stay; the rule adds its label back to the row it matches.
+        assert_eq!(labels_of(paid), ["MINE", "PAYMENT"]);
+        assert_eq!(labels_of(other), ["ALSO MINE"]);
 
-        // Cleared by hand: no longer hand-set, so the next save types it from the rules.
-        crate::statement_types::set_type(&db, org.id, paid.id, None)
-            .await
-            .unwrap();
-        store(&db, &org, user, "a.csv", "x", &typed, None)
-            .await
-            .unwrap();
-        let rows = org_transactions(&db, org.id, None).await.unwrap();
-        let row = rows.iter().find(|r| r.id == paid.id).unwrap();
-        assert_eq!(row.category.as_deref(), Some("PAYMENT"));
-        assert!(!row.type_manual);
         // Another org's row can't be touched.
         assert!(
-            !crate::statement_types::set_type(&db, org.id + 1, paid.id, Some("X"))
+            !statement_labels::set_labels(&db, org.id + 1, paid, &["MINE".into()])
                 .await
                 .unwrap()
         );
-        let _ = first;
     }
 
     #[tokio::test]
-    async fn types_picked_in_the_preview_are_hand_set() {
+    async fn labels_set_in_the_preview_are_exactly_the_rows_labels() {
         let (db, org, user) = test_db().await;
-        let typed = parsed(&[rule("PAYMENT", &["PAYMENT"])]);
-        let paid = typed
+        add_labels(&db, org.id, &["MINE", "OTHER", "PAYMENT"]).await;
+        let labelled = parsed(&[rule("PAYMENT", &["PAYMENT"])]);
+        let paid = labelled
             .transactions
             .iter()
-            .find(|t| t.category.is_some())
+            .find(|t| !t.labels.is_empty())
             .unwrap()
             .id;
-        let plain = typed
+        let plain = labelled
             .transactions
             .iter()
-            .find(|t| t.category.is_none())
+            .find(|t| t.labels.is_empty())
             .unwrap()
             .id;
-        let row = |rows: &[OrgTransaction], id: i64| {
-            let r = rows.iter().find(|r| r.txn_id == id).unwrap();
-            (r.category.clone(), r.type_manual)
+        let labels_of = |rows: &[OrgTransaction], id: i64| {
+            rows.iter().find(|r| r.txn_id == id).unwrap().labels.clone()
         };
 
-        // New rows: a pick is hand-set; a cleared rule type is stored blank, not hand-set.
-        let picks = Picks::from([(plain, Some("MINE".to_string())), (paid, None)]);
+        // New rows: picked labels are the row's, and a row picked with none has none (the rule's
+        // label isn't added to it).
+        let picks = Picks::from([(plain, vec!["MINE".to_string()]), (paid, vec![])]);
         let acc = test_account(&db, org.id, "123456789").await;
-        store_with(&db, &org, acc, user, "a.csv", "x", &typed, None, &picks)
+        store_with(&db, &org, acc, user, "a.csv", "x", &labelled, None, &picks)
             .await
             .unwrap();
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        assert_eq!(row(&rows, plain), (Some("MINE".into()), true));
-        assert_eq!(row(&rows, paid), (None, false));
+        assert_eq!(labels_of(&rows, plain), ["MINE"]);
+        assert!(labels_of(&rows, paid).is_empty());
 
-        // Saved again without picks: the hand-set one stays; the cleared one is typed again.
-        store(&db, &org, user, "a.csv", "x", &typed, None)
+        // Saved again without picks: labels stay, and the rule adds its label.
+        store(&db, &org, user, "a.csv", "x", &labelled, None)
             .await
             .unwrap();
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        assert_eq!(row(&rows, plain), (Some("MINE".into()), true));
-        assert_eq!(row(&rows, paid), (Some("PAYMENT".into()), false));
+        assert_eq!(labels_of(&rows, plain), ["MINE"]);
+        assert_eq!(labels_of(&rows, paid), ["PAYMENT"]);
 
-        // A pick also replaces an existing hand-set type.
-        let picks = Picks::from([(plain, Some("OTHER".to_string()))]);
-        store_with(&db, &org, acc, user, "a.csv", "x", &typed, None, &picks)
+        // A pick replaces a stored row's labels.
+        let picks = Picks::from([(plain, vec!["OTHER".to_string(), "PAYMENT".to_string()])]);
+        store_with(&db, &org, acc, user, "a.csv", "x", &labelled, None, &picks)
             .await
             .unwrap();
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        assert_eq!(row(&rows, plain), (Some("OTHER".into()), true));
+        assert_eq!(labels_of(&rows, plain), ["OTHER", "PAYMENT"]);
     }
 
     #[tokio::test]
     async fn saved_rules_can_be_applied_to_stored_rows() {
         let (db, org, user) = test_db().await;
+        add_labels(&db, org.id, &["CARD", "MINE", "OTHER"]).await;
         store(&db, &org, user, "a.csv", "x", &parsed(&[]), None)
             .await
             .unwrap();
@@ -1994,74 +1976,68 @@ mod tests {
             .filter(|r| r.description.to_uppercase().contains("DEBIT CARD"))
             .map(|r| r.id)
             .collect();
-        assert!(cards.len() >= 2, "the sample has card purchases");
-        // One is hand-set: applying rules never touches it.
-        crate::statement_types::set_type(&db, org.id, cards[0], Some("MINE"))
+        assert!(cards.len() >= 3, "the sample has card purchases");
+        // One has a label already, and one of the rules' labels.
+        statement_labels::set_labels(&db, org.id, cards[0], &["MINE".into(), "OTHER".into()])
             .await
             .unwrap();
-        for (position, (typ, contains)) in [("CARD", "DEBIT CARD"), ("OTHER", "CARD")]
+        for (position, (label, contains)) in [("CARD", "DEBIT CARD"), ("OTHER", "CARD")]
             .into_iter()
             .enumerate()
         {
             db::query(
-                "INSERT INTO statement_type_rules (org_id, account_id, position, type, contains)
+                "INSERT INTO statement_label_rules (org_id, account_id, position, label, contains)
                  VALUES (?, ?, ?, ?, ?)",
             )
             .bind(org.id)
             .bind(account)
             .bind(position as i64)
-            .bind(typ)
+            .bind(label)
             .bind(serde_json::to_string(&[contains]).unwrap())
             .execute(&db)
             .await
             .unwrap();
         }
 
-        // Rule 1 wins; rule 2 never comes first, so applying it alone changes nothing.
-        let all = type_changes(&db, account, None).await.unwrap();
+        // Both rules match every card row; only labels a row doesn't have are on offer.
+        let all = label_changes(&db, account, None).await.unwrap();
         assert_eq!(
             all.iter().map(|c| c.id).collect::<BTreeSet<_>>(),
-            cards[1..].iter().copied().collect()
+            cards.iter().copied().collect()
         );
-        assert!(all
-            .iter()
-            .all(|c| c.to == "CARD" && c.rule == 0 && c.from.is_none()));
-        assert!(type_changes(&db, account, Some(1))
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(type_changes(&db, account, Some(2)).await.is_err());
+        let change = |id| all.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(change(cards[0]).add, ["CARD"]);
+        assert_eq!(change(cards[0]).labels, ["MINE", "OTHER"]);
+        assert_eq!(change(cards[1]).add, ["CARD", "OTHER"]);
+        // One rule alone: its label only.
+        let second = label_changes(&db, account, Some(1)).await.unwrap();
+        assert!(second.iter().all(|c| c.add == ["OTHER"]));
+        assert_eq!(second.len(), cards.len() - 1);
+        assert!(label_changes(&db, account, Some(2)).await.is_err());
 
-        // Only accepted rows, with the type the user saw, are changed.
-        let mut accepted: HashMap<i64, String> = all.iter().map(|c| (c.id, c.to.clone())).collect();
-        let skipped = all[0].id;
+        // Only accepted rows, and only the labels the user saw, are added.
+        let skipped = cards[1];
+        let stale = cards[2];
+        let mut accepted: HashMap<i64, Vec<String>> =
+            all.iter().map(|c| (c.id, c.add.clone())).collect();
         accepted.remove(&skipped);
-        accepted.insert(cards[0], "CARD".into()); // hand-set: not a change on offer
-        if let Some(c) = all.get(1) {
-            accepted.insert(c.id, "STALE".into()); // not what the rules give now
-        }
-        let stale = all.get(1).map(|c| c.id);
+        accepted.insert(stale, vec!["STALE".into()]); // not what the rules add
         let updated = apply_changes(&db, account, None, &accepted).await.unwrap();
-        assert_eq!(
-            updated as usize,
-            all.len() - 1 - usize::from(stale.is_some())
-        );
+        assert_eq!(updated as usize, cards.len() - 2);
 
         let rows = org_transactions(&db, org.id, None).await.unwrap();
-        let typ = |id| rows.iter().find(|r| r.id == id).unwrap().category.clone();
-        assert_eq!(typ(cards[0]).as_deref(), Some("MINE"));
-        assert_eq!(typ(skipped), None);
-        if let Some(id) = stale {
-            assert_eq!(typ(id), None);
-        }
+        let labels_of = |id| rows.iter().find(|r| r.id == id).unwrap().labels.clone();
+        assert_eq!(labels_of(cards[0]), ["CARD", "MINE", "OTHER"]);
+        assert!(labels_of(skipped).is_empty());
+        assert!(labels_of(stale).is_empty());
         // What's left on offer is exactly what wasn't applied.
-        let left: BTreeSet<i64> = type_changes(&db, account, None)
+        let left: BTreeSet<i64> = label_changes(&db, account, None)
             .await
             .unwrap()
             .iter()
             .map(|c| c.id)
             .collect();
-        assert_eq!(left, [Some(skipped), stale].into_iter().flatten().collect());
+        assert_eq!(left, [skipped, stale].into_iter().collect());
     }
 
     #[tokio::test]
@@ -2218,12 +2194,12 @@ mod tests {
         user: i64,
         account: i64,
         rules: &[RuleJson],
-        user_picks: Picks,
+        picks: Picks,
     ) -> Statement {
-        let (st, file_types, _) =
-            parse_statement(SHEET, &validate_rules(rules).unwrap(), &[]).unwrap();
-        let picks = save_picks(db, org.id, account, &file_types, user_picks)
+        let (mut st, _) = parse_statement(SHEET, &validate_rules(rules).unwrap(), &[]).unwrap();
+        resolve_labels(db, org.id, &mut st, true)
             .await
+            .map_err(|_| ())
             .unwrap();
         store_with(db, org, account, user, "sheet.csv", "s", &st, None, &picks)
             .await
@@ -2232,16 +2208,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn google_sheet_types_are_hand_set_and_join_the_list() {
+    async fn google_sheet_labels_join_the_list_and_rules_add_to_them() {
         let (db, org, user) = test_db().await;
         let account = test_account(&db, org.id, "").await;
         // "Fees" is already on the list: the sheet's "FEES" takes its spelling.
-        db::query("INSERT INTO statement_types (org_id, name) VALUES (?, 'Fees')")
-            .bind(org.id)
-            .execute(&db)
-            .await
-            .unwrap();
-        // A rule only types rows the sheet left blank.
+        add_labels(&db, org.id, &["Fees"]).await;
         let st = save_sheet(
             &db,
             &org,
@@ -2260,35 +2231,32 @@ mod tests {
                 .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount_cents == cents)
                 .unwrap()
         };
-        let fee = fee_at(-12_000);
+        // The sheet's label, and the rule's added to it.
+        assert_eq!(fee_at(-12_000).labels, ["Fees", "MUNI"]);
         assert_eq!(
-            (fee.category.as_deref(), fee.type_manual),
-            (Some("Fees"), true)
+            by_desc("IB PAYMENT TO EXAMPLE MUNICIPALITY ACC 001").labels,
+            ["MUNI"]
         );
-        let muni = by_desc("IB PAYMENT TO EXAMPLE MUNICIPALITY ACC 001");
-        assert_eq!(
-            (muni.category.as_deref(), muni.type_manual),
-            (Some("MUNI"), false)
-        );
-        // The zeroed duplicate (its n8n `_` removed) has no type in the sheet, so the rule types it.
-        assert_eq!(fee_at(0).category.as_deref(), Some("MUNI"));
+        // The zeroed duplicate (its n8n `_` removed) has no label in the sheet: just the rule's.
+        assert_eq!(fee_at(0).labels, ["MUNI"]);
 
         let bond = by_desc("REGISTERED DC DEBIT HOME LOAN DC   0000001       280201");
         assert_eq!(bond.effective_date.as_deref(), Some("2028-01-31"));
-        assert_eq!(bond.category.as_deref(), Some("BOND REPAYMENT"));
+        assert_eq!(bond.labels, ["BOND REPAYMENT"]);
         assert_eq!(rows.len(), 9);
 
-        let names: Vec<String> =
-            db::query_scalar("SELECT name FROM statement_types WHERE org_id = ? ORDER BY name")
-                .bind(org.id)
-                .fetch_all(&db)
-                .await
-                .unwrap();
-        assert_eq!(names, ["BOND REPAYMENT", "Fees", "RENT"]);
+        let names: Vec<String> = db::query_scalar(
+            "SELECT name FROM statement_labels WHERE org_id = ? ORDER BY name COLLATE NOCASE",
+        )
+        .bind(org.id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(names, ["BOND REPAYMENT", "Fees", "MUNI", "RENT"]);
     }
 
     #[tokio::test]
-    async fn google_sheet_types_never_replace_a_hand_set_one_but_preview_picks_do() {
+    async fn saving_a_sheet_again_adds_its_labels_and_preview_picks_replace_them() {
         let (db, org, user) = test_db().await;
         let account = test_account(&db, org.id, "").await;
         save_sheet(&db, &org, user, account, &[], Picks::new()).await;
@@ -2298,17 +2266,18 @@ mod tests {
             .find(|r| r.description == "FIXED MONTHLY FEE " && r.amount_cents == -12_000)
             .unwrap();
         let rent = rows.iter().find(|r| r.description == "Split rent").unwrap();
-        crate::statement_types::set_type(&db, org.id, fee.id, Some("RENT"))
+        statement_labels::set_labels(&db, org.id, fee.id, &["RENT".into()])
             .await
             .unwrap();
 
-        // Saving the sheet again keeps the type set in the app; a preview pick still wins.
-        let picks = Picks::from([(rent.txn_id, Some("FEES".to_string()))]);
+        // Saving the sheet again adds its label back beside the one set in the app; a preview
+        // pick replaces a row's labels.
+        let picks = Picks::from([(rent.txn_id, vec!["FEES".to_string()])]);
         save_sheet(&db, &org, user, account, &[], picks).await;
         let rows = org_transactions(&db, org.id, Some(account)).await.unwrap();
-        let typ = |id: i64| rows.iter().find(|r| r.id == id).unwrap().category.clone();
-        assert_eq!(typ(fee.id).as_deref(), Some("RENT"));
-        assert_eq!(typ(rent.id).as_deref(), Some("FEES"));
+        let labels_of = |id: i64| rows.iter().find(|r| r.id == id).unwrap().labels.clone();
+        assert_eq!(labels_of(fee.id), ["FEES", "RENT"]);
+        assert_eq!(labels_of(rent.id), ["FEES"]);
     }
 
     #[tokio::test]
@@ -2322,7 +2291,7 @@ mod tests {
         bank.format = Format::SbCsv;
         for t in &mut bank.transactions {
             t.effective_date = None;
-            t.category = None;
+            t.labels.clear();
         }
         store_with(
             &db,

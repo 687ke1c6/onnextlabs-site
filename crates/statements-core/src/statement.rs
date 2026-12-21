@@ -141,9 +141,10 @@ pub struct Transaction {
     /// As written in the file (the id uses it in cents).
     pub amount: String,
     pub currency: String,
-    /// Goes in the `type` column: from the file when its format has one (`googlesheet_csv`), otherwise from the
-    /// category rules (`categories.rs`), if any match.
-    pub category: Option<String>,
+    /// Its labels, each once (names ignore case), in the order they were given: the file's own when its format
+    /// has them (`googlesheet_csv`), then those the label rules add (`labels.rs`). Written to a sheet's `labels`
+    /// column comma-separated.
+    pub labels: Vec<String>,
     /// `YYYY-MM-DD`: the date the row counts towards when it isn't `date` (e.g. a bond repayment on the 1st that
     /// belongs to the month before). Only `googlesheet_csv` states one; set by hand there.
     pub effective_date: Option<String>,

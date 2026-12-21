@@ -34,7 +34,7 @@ const TransactionsPage = lazyRouteComponent(() => import("~/routes/portal/org/Tr
 const SummaryPage = lazyRouteComponent(() => import("~/routes/portal/org/Summary"), "SummaryPage");
 const UploadsPage = lazyRouteComponent(() => import("~/routes/portal/org/Statements"), "UploadsPage");
 const StatementDetailPage = lazyRouteComponent(() => import("~/routes/portal/org/StatementDetail"), "StatementDetailPage");
-const TypeRulesPage = lazyRouteComponent(() => import("~/routes/portal/org/TypeRules"), "TypeRulesPage");
+const LabelRulesPage = lazyRouteComponent(() => import("~/routes/portal/org/LabelRules"), "LabelRulesPage");
 const TemplateEditorPage = lazyRouteComponent(() => import("~/routes/portal/org/TemplateEditor"), "TemplateEditorPage");
 const BankingPage = lazyRouteComponent(() => import("~/routes/portal/org/Banking"), "BankingPage");
 const QuickFiltersPage = lazyRouteComponent(() => import("~/routes/portal/org/QuickFilters"), "QuickFiltersPage");
@@ -50,7 +50,7 @@ const QuickFiltersPage = lazyRouteComponent(() => import("~/routes/portal/org/Qu
 // /portal/<org>/statements     every saved transaction (read-statements)
 // /portal/<org>/statements/summary   the chosen account month by month (read-statements)
 // /portal/<org>/statements/uploads   saved statement files and upload exclusions; uploading needs write-statements
-// /portal/<org>/statements/rules     the account's type rules (editing needs write-statements)
+// /portal/<org>/statements/rules     the account's label rules (editing needs write-statements)
 // /portal/<org>/statements/filters?grid=statement|summary  a grid's quick filters, opened from its
 //                              "⋯" menu (editing needs write-statements)
 // /portal/<org>/banking      its bank accounts and statement templates, from the Manage menu
@@ -86,7 +86,7 @@ const orgDocumentsRoute = createRoute({
 const orgStatementsRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements", component: TransactionsPage });
 const orgSummaryRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/summary", component: SummaryPage });
 const orgUploadsRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/uploads", component: UploadsPage });
-const orgTypeRulesRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/rules", component: TypeRulesPage });
+const orgLabelRulesRoute = createRoute({ getParentRoute: () => orgRoute, path: "statements/rules", component: LabelRulesPage });
 const orgBankingRoute = createRoute({ getParentRoute: () => orgRoute, path: "banking", component: BankingPage });
 const orgTemplateEditorRoute = createRoute({
   getParentRoute: () => orgRoute,
@@ -147,7 +147,7 @@ export const router = createRouter({
         orgStatementsRoute,
         orgSummaryRoute,
         orgUploadsRoute,
-        orgTypeRulesRoute,
+        orgLabelRulesRoute,
         orgBankingRoute,
         orgQuickFiltersRoute,
         orgTemplateEditorRoute,

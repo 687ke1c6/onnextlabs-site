@@ -18,7 +18,8 @@ import {
   formatAmount,
   formatDate,
   formatPeriod,
-  fetchTypes,
+  createLabel,
+  fetchLabels,
   type Account,
   type IdCheck,
   type Preview,
@@ -152,7 +153,7 @@ function AccountCheckBanner(props: {
  * A Google Sheet export states its rows' ids. Rows get new ids computed from them either way; the
  * stated ones are checked to show the import read the sheet as it was written.
  */
-function IdCheckBanner(props: { check: IdCheck; newTypes: string[] }) {
+function IdCheckBanner(props: { check: IdCheck; newLabels: string[] }) {
   const c = () => props.check;
   const matched = () => c().current + c().n8n_matched + c().n8n_reformatted;
   const total = () => matched() + c().mismatched.length;
@@ -190,8 +191,8 @@ function IdCheckBanner(props: { check: IdCheck; newTypes: string[] }) {
           </p>
         </Show>
         <p class="text-muted-foreground">
-          Categories from the sheet are saved as set by hand
-          <Show when={props.newTypes.length}>, and {props.newTypes.join(", ")} will be added to the categories list</Show>.
+          Labels from the sheet are added to the rows' labels
+          <Show when={props.newLabels.length}>, and {props.newLabels.join(", ")} will be added to the labels list</Show>.
         </p>
       </div>
     </div>
@@ -215,18 +216,26 @@ function UploadPanel(props: {
 
   const [file, setFile] = createSignal<File | null>(null);
   const [preview, setPreview] = createSignal<Preview | null>(null);
-  // Types picked in the preview, by row id (null = cleared). Saved as hand-set.
-  const [picks, setPicks] = createSignal<Record<number, string | null>>({});
-  const [types] = createResource(() => org.slug, fetchTypes);
+  // Labels chosen in the preview, by row id: those rows are saved with exactly these labels.
+  const [picks, setPicks] = createSignal<Record<number, string[]>>({});
+  const [labelList, { mutate: setLabelList }] = createResource(() => org.slug, fetchLabels);
   const [formats] = createResource(fetchFormats);
-  const typeNames = () => (settled(types) ?? []).map((t) => t.name);
+  // The list's labels and the file's new ones (they join the list when it's saved).
+  const labelNames = () => {
+    const names = (settled(labelList) ?? []).map((l) => l.name);
+    for (const l of preview()?.new_labels ?? []) if (!names.some((n) => n.toLowerCase() === l.toLowerCase())) names.push(l);
+    return names;
+  };
+  const addLabel = async (name: string) => {
+    setLabelList(await createLabel(org.slug, name));
+  };
   // The preview's rows with the picks applied, as they'll be saved.
   const shownRows = createMemo(() => {
     const p = preview();
     if (!p) return [];
     const chosen = picks();
     return p.transactions.map((t) =>
-      t.txn_id in chosen ? { ...t, type: chosen[t.txn_id], type_manual: chosen[t.txn_id] !== null } : t,
+      t.txn_id in chosen ? { ...t, labels: chosen[t.txn_id] } : t,
     );
   });
   const [busy, setBusy] = createSignal<"reading" | "saving" | null>(null);
@@ -405,7 +414,7 @@ function UploadPanel(props: {
               <Fact label="Format" value={p().format_name} />
               <Fact label="Account in the file" value={p().account_number ?? "Not stated"} />
               <Fact label="Period" value={formatPeriod(p().first_date, p().last_date)} />
-              <Fact label="Rows" value={`${p().rows} (${shownRows().filter((t) => t.type).length} categorised)`} />
+              <Fact label="Rows" value={`${p().rows} (${shownRows().filter((t) => t.labels.length).length} labelled)`} />
             </dl>
             <Show when={props.uploads()?.account === p().account.id ? props.uploads() : undefined}>
               {(saved) => (
@@ -419,7 +428,7 @@ function UploadPanel(props: {
               )}
             </Show>
             <AccountCheckBanner preview={p()} onSwitch={props.onSwitch} onSetIdentifier={setIdentifier} />
-            <Show when={p().id_check}>{(check) => <IdCheckBanner check={check()} newTypes={p().new_types} />}</Show>
+            <Show when={p().id_check}>{(check) => <IdCheckBanner check={check()} newLabels={p().new_labels} />}</Show>
             <p class="mt-3 text-sm text-muted-foreground">
               {p().new} new {p().new === 1 ? "row" : "rows"}
               <Show when={p().existing > 0}>
@@ -457,14 +466,15 @@ function UploadPanel(props: {
             </Show>
 
             <p class="mt-3 text-xs text-muted-foreground">
-              Change any row's category below before saving. A category you pick here is set by hand: later saves won't change it.
+              Change any row's labels below before saving. Rules only ever add labels, so later saves won't take these off.
             </p>
             <div class="mt-2 max-h-[28rem] overflow-y-auto">
               <TransactionsTable
                 rows={shownRows()}
                 showStored
-                types={typeNames()}
-                onType={(t, type) => setPicks((all) => ({ ...all, [t.txn_id]: type }))}
+                labels={labelNames()}
+                onLabels={(t, labels) => setPicks((all) => ({ ...all, [t.txn_id]: labels }))}
+                onCreateLabel={addLabel}
               />
             </div>
 

@@ -27,10 +27,10 @@ pub struct Summary {
     /// Rows whose id was already in the tab.
     pub existing: usize,
     pub appended: usize,
-    /// Existing rows whose `type` cell was overwritten (every copy of a repeated id counts).
+    /// Existing rows whose `labels` cell was overwritten (every copy of a repeated id counts).
     pub updated: usize,
-    /// Rows sent with a category (`type`).
-    pub categorised: usize,
+    /// Rows sent with at least one label.
+    pub labelled: usize,
     pub wrote_header: bool,
     /// Non-blank cells in the id column that aren't ids (e.g. notes or totals); ignored.
     pub unreadable_ids: usize,
@@ -68,7 +68,7 @@ pub fn upload(google: &Google, target: &Target, statement: &Statement) -> Result
         let col = column_letter(layout.id_index());
         let ids = google.read_values(id, &format!("{tab}!{col}2:{col}"))?;
         existing = Existing::from_column(ids.into_iter().map(|row| row.into_iter().next()));
-        if let Some(type_index) = layout.index_of(Column::Type) {
+        if let Some(type_index) = layout.index_of(Column::Labels) {
             let col = column_letter(type_index);
             let types = google.read_values(id, &format!("{tab}!{col}2:{col}"))?;
             existing.types = types
@@ -86,7 +86,7 @@ pub fn upload(google: &Google, target: &Target, statement: &Statement) -> Result
     if !plan.updates.is_empty() {
         let col = column_letter(
             layout
-                .index_of(Column::Type)
+                .index_of(Column::Labels)
                 .expect("updates need a type column"),
         );
         let data = plan
@@ -116,21 +116,21 @@ pub fn upload(google: &Google, target: &Target, statement: &Statement) -> Result
         existing: statement.transactions.len() - plan.new_rows,
         appended: plan.new_rows,
         updated: plan.updates.len(),
-        categorised: statement
+        labelled: statement
             .transactions
             .iter()
-            .filter(|t| t.category.is_some())
+            .filter(|t| !t.labels.is_empty())
             .count(),
         wrote_header: empty_header && !plan.rows.is_empty(),
         unreadable_ids: existing.unreadable,
     })
 }
 
-/// What the tab already holds: where each id is (sheet row numbers, 1-based) and the `type` cells.
+/// What the tab already holds: where each id is (sheet row numbers, 1-based) and the `labels` cells.
 #[derive(Default)]
 struct Existing {
     rows: HashMap<i64, Vec<usize>>,
-    /// The `type` column from row 2 down (index 0 = row 2); empty when the tab has no `type` column.
+    /// The `labels` column from row 2 down (index 0 = row 2); empty when the tab has no `labels` column.
     types: Vec<String>,
     unreadable: usize,
 }
@@ -160,15 +160,15 @@ struct Plan {
     /// Rows to append, header row first when there is one.
     rows: Vec<Vec<Cell>>,
     new_rows: usize,
-    /// `type` cells to overwrite: (sheet row, new type).
+    /// `labels` cells to overwrite: (sheet row, the row's labels as one text).
     updates: Vec<(usize, String)>,
 }
 
 /// New ids are appended in file order, after the header row for an empty tab (no header when there's nothing to
-/// append). Ids already in the tab get their `type` overwritten wherever it differs, in every copy; a blank type
-/// leaves the cell alone, and a tab without a `type` column gets no updates.
+/// append). Ids already in the tab get their `labels` cell overwritten wherever it differs, in every copy; a row
+/// without labels leaves the cell alone, and a tab without a `labels` column gets no updates.
 fn plan(layout: &Layout, write_header: bool, existing: &Existing, txs: &[Transaction]) -> Plan {
-    let has_type = layout.index_of(Column::Type).is_some();
+    let has_type = layout.index_of(Column::Labels).is_some();
     let mut new = Vec::new();
     let mut updates = Vec::new();
     let mut seen = HashSet::new();
@@ -176,11 +176,12 @@ fn plan(layout: &Layout, write_header: bool, existing: &Existing, txs: &[Transac
         match existing.rows.get(&t.id) {
             None => new.push(t),
             Some(rows) => {
-                let Some(category) = t.category.as_ref().filter(|_| has_type) else {
+                let category = crate::labels::join(&t.labels);
+                if !has_type || category.is_empty() {
                     continue;
-                };
+                }
                 for &row in rows {
-                    if seen.insert(row) && existing.type_at(row) != category {
+                    if seen.insert(row) && existing.type_at(row) != category.as_str() {
                         updates.push((row, category.clone()));
                     }
                 }
@@ -257,7 +258,7 @@ mod tests {
             description: description.into(),
             amount: amount.into(),
             currency: "ZAR".into(),
-            category: None,
+            labels: Vec::new(),
             effective_date: None,
             hand_added: false,
         }
@@ -288,7 +289,7 @@ mod tests {
     }
 
     fn typed(mut t: Transaction, category: &str) -> Transaction {
-        t.category = Some(category.into());
+        t.labels = crate::labels::split(category);
         t
     }
 
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn existing_rows_get_their_type_overwritten_in_every_copy() {
-        let layout = Layout::from_headers(&["id", "type"]).unwrap();
+        let layout = Layout::from_headers(&["id", "labels"]).unwrap();
         let txs = [
             typed(tx(1, "2026-05-29", "A", "-1"), "FEES"),
             typed(tx(2, "2026-05-30", "B", "-2"), "RENT"),
@@ -349,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_blank_type_never_replaces_one() {
-        let layout = Layout::from_headers(&["id", "type"]).unwrap();
+        let layout = Layout::from_headers(&["id", "labels"]).unwrap();
         let txs = [tx(1, "2026-05-29", "A", "-1")];
         let plan = plan(&layout, false, &existing(&[(1, 2)], &["FEES"]), &txs);
         assert!(plan.updates.is_empty());

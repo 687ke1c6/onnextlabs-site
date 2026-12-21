@@ -1,6 +1,6 @@
 //! Quick filter expressions: a SQLite `WHERE` expression the user writes, checked before it runs.
 //!
-//! `type IN ('EXP', 'ABC') AND day() >= '2025-03-01'` is parsed with `sqlparser` (SQLite dialect),
+//! `label IN ('EXP', 'ABC') AND day() >= '2025-03-01'` is parsed with `sqlparser` (SQLite dialect),
 //! then walked: only what's allowed here gets through, and it's written out again as SQL with every
 //! value a bound parameter. The user's text never reaches the database as SQL, so it can't read
 //! other tables, other organisations' rows, or anything else, however it's written.
@@ -8,6 +8,10 @@
 //! Allowed:
 //! - **fields** from the grid's list ([`Fields`]), as bare names; each maps to fixed SQL. Unknown
 //!   names are refused.
+//! - **`label`**, a row's labels (a row has any number): `label = 'X'` is true when X is one of
+//!   them, `label IN ('X', 'Y')` when either is, `label LIKE 'X%'` when one matches; `!=`, `NOT IN`
+//!   and `NOT LIKE` when none does; `label IS NULL` when the row has no labels. `label` can't be
+//!   used any other way.
 //! - **values**: text in 'single' or "double" quotes (double quotes are text here, not names, as
 //!   people expect), numbers, `true`/`false`, `null`.
 //! - **operators**: `=` `==` `!=` `<>` `<` `<=` `>` `>=`, `AND` `OR` `NOT`, `+ - * / %`, `||`,
@@ -24,10 +28,10 @@
 //! can use, for the editor.
 //!
 //! **Comparisons are two-valued.** In SQL, comparing with a missing value is neither true nor false,
-//! so `type != 'RENT'` would quietly leave out rows without a type. Here every comparison is true or
+//! so `description != 'X'` would quietly leave out rows without one. Here every comparison is true or
 //! false, and a negated one (`!=`, `NOT IN`, `NOT LIKE`, `NOT BETWEEN`, `NOT (…)`) is true for a
-//! missing value: rows without a type *are* "not RENT". **Text comparisons ignore case**, as the
-//! type and description filters always have.
+//! missing value: rows without labels *are* "not RENT". **Text comparisons ignore case**, as the
+//! label and description filters always have.
 
 use std::sync::Arc;
 
@@ -249,6 +253,8 @@ pub enum Kind {
     Date,
     Number,
     Bool,
+    /// A row's labels: only compared as the module docs say ([`label_exists`]).
+    Labels,
 }
 
 /// A name an expression can use, and the SQL it stands for.
@@ -311,10 +317,10 @@ pub const STATEMENT: Fields = Fields {
             about: "The description",
         },
         Field {
-            name: "type",
-            sql: "t.type",
-            kind: Kind::Text,
-            about: "The category (null when it has none)",
+            name: "label",
+            sql: "",
+            kind: Kind::Labels,
+            about: "The row's labels: label = 'RENT' is true when RENT is one of them, label IN ('A', 'B') when either is, label IS NULL when it has none",
         },
         Field {
             name: "amount",
@@ -456,10 +462,10 @@ pub fn combine(groups: Vec<Vec<Compiled>>) -> Option<Compiled> {
     })
 }
 
-/// The category names an expression compares `type` with (`type = 'X'`, `type != 'X'`,
-/// `type IN ('X', …)`), each with where its quoted text starts. Nothing for an expression that
+/// The label names an expression compares `label` with (`label = 'X'`, `label != 'X'`,
+/// `label IN ('X', …)`), each with where its quoted text starts. Nothing for an expression that
 /// doesn't parse.
-fn type_literals(expression: &str) -> Vec<(String, Location)> {
+fn label_literals(expression: &str) -> Vec<(String, Location)> {
     let dialect = SQLiteDialect {};
     let Ok(expr) = Parser::new(&dialect)
         .try_with_sql(expression)
@@ -468,12 +474,13 @@ fn type_literals(expression: &str) -> Vec<(String, Location)> {
         return Vec::new();
     };
     let mut found = Vec::new();
-    collect_type_literals(&expr, &mut found);
+    collect_label_literals(&expr, &mut found);
     found
 }
 
-fn is_type(e: &Expr) -> bool {
-    matches!(e, Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("type"))
+/// The bare name `label`.
+fn is_label(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("label"))
 }
 
 /// A text value as written: `'X'`, `"X"`.
@@ -490,44 +497,44 @@ fn text_literal(e: &Expr) -> Option<(String, Location)> {
     }
 }
 
-fn collect_type_literals(e: &Expr, found: &mut Vec<(String, Location)>) {
+fn collect_label_literals(e: &Expr, found: &mut Vec<(String, Location)>) {
     match e {
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
                 for (field, value) in [(left, right), (right, left)] {
-                    if is_type(field) {
+                    if is_label(field) {
                         found.extend(text_literal(value));
                     }
                 }
             }
-            collect_type_literals(left, found);
-            collect_type_literals(right, found);
+            collect_label_literals(left, found);
+            collect_label_literals(right, found);
         }
         Expr::In {
             expr,
             target: InTarget::List(list),
             ..
-        } if is_type(expr) => found.extend(list.iter().filter_map(text_literal)),
+        } if is_label(expr) => found.extend(list.iter().filter_map(text_literal)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
-            collect_type_literals(inner, found)
+            collect_label_literals(inner, found)
         }
         _ => {}
     }
 }
 
-/// The categories `expression` compares `type` with, as written.
-pub fn type_names(expression: &str) -> Vec<String> {
-    type_literals(expression)
+/// The labels `expression` compares `label` with, as written.
+pub fn label_names(expression: &str) -> Vec<String> {
+    label_literals(expression)
         .into_iter()
         .map(|(n, _)| n)
         .collect()
 }
 
-/// `expression` with every comparison of `type` with `old` (any case) comparing with `new`
+/// `expression` with every comparison of `label` with `old` (any case) comparing with `new`
 /// instead, the rest exactly as written; `None` when it has none.
-pub fn rename_type(expression: &str, old: &str, new: &str) -> Option<String> {
+pub fn rename_label(expression: &str, old: &str, new: &str) -> Option<String> {
     // Byte offsets of the quoted values to replace, from their (1-based line, column) starts.
-    let starts: Vec<usize> = type_literals(expression)
+    let starts: Vec<usize> = label_literals(expression)
         .into_iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case(old))
         .filter_map(|(_, at)| byte_offset(expression, at))
@@ -657,7 +664,7 @@ pub fn compile(
     basis: DateBasis,
 ) -> Result<Compiled, FilterError> {
     if expression.trim().is_empty() {
-        return Err(error("Write an expression, e.g. type = 'RENT'."));
+        return Err(error("Write an expression, e.g. label = 'RENT'."));
     }
     if expression.chars().count() > MAX_CHARS {
         return Err(error(format!(
@@ -722,6 +729,15 @@ enum Out {
 }
 
 impl Writer<'_> {
+    /// `e` is the bare name of this grid's labels field.
+    fn is_labels(&self, e: &Expr) -> bool {
+        is_label(e)
+            && self
+                .fields
+                .get("label")
+                .is_some_and(|f| f.kind == Kind::Labels)
+    }
+
     fn value(&mut self, v: Value, at: Location) -> Result<String, FilterError> {
         if self.params.len() >= MAX_VALUES {
             return Err(error_at(
@@ -747,6 +763,9 @@ impl Writer<'_> {
                     return Err(error_at("Put text in 'single' or \"double\" quotes.", at));
                 }
                 None => match self.fields.get(&ident.value) {
+                    Some(f) if f.kind == Kind::Labels => {
+                        return Err(error_at(LABEL_USE, at));
+                    }
                     Some(f) => (
                         format!("({})", f.sql),
                         if f.kind == Kind::Text {
@@ -782,6 +801,9 @@ impl Writer<'_> {
                 }
             }
             Expr::BinaryOp { left, op, right } => self.binary(left, op, right, d, at)?,
+            // No labels / some.
+            Expr::IsNull(inner) if self.is_labels(inner) => predicate(&label_exists("1"), true),
+            Expr::IsNotNull(inner) if self.is_labels(inner) => predicate(&label_exists("1"), false),
             Expr::IsNull(inner) => (format!("({} IS NULL)", self.expr(inner, d)?.0), Out::Other),
             Expr::IsNotNull(inner) => (
                 format!("({} IS NOT NULL)", self.expr(inner, d)?.0),
@@ -798,6 +820,13 @@ impl Writer<'_> {
                     return Err(error_at(
                         "LIKE ANY and ESCAPE aren't allowed; use % and _ in the pattern.",
                         at,
+                    ));
+                }
+                if self.is_labels(expr) {
+                    let (pattern, _) = self.expr(pattern, d)?;
+                    return Ok(predicate(
+                        &label_exists(&format!("l.name LIKE {pattern}")),
+                        *negated,
                     ));
                 }
                 let (left, _) = self.expr(expr, d)?;
@@ -817,6 +846,20 @@ impl Writer<'_> {
                         at,
                     ));
                 };
+                if self.is_labels(expr) {
+                    let mut items = Vec::with_capacity(list.len());
+                    for item in list {
+                        items.push(self.expr(item, d)?.0);
+                    }
+                    if items.is_empty() {
+                        return Err(error_at("IN needs at least one value.", at));
+                    }
+                    // The label names compare ignoring case (the column's collation).
+                    return Ok(predicate(
+                        &label_exists(&format!("l.name IN ({})", items.join(", "))),
+                        *negated,
+                    ));
+                }
                 let (left, out) = self.expr(expr, d)?;
                 let mut items = Vec::with_capacity(list.len());
                 let mut text = out == Out::Text;
@@ -878,6 +921,18 @@ impl Writer<'_> {
         at: Location,
     ) -> Result<(String, Out), FilterError> {
         use BinaryOperator as B;
+        // `label = X`: one of the row's labels is X (`!=`: none is).
+        if matches!(op, B::Eq | B::NotEq) && (self.is_labels(left) || self.is_labels(right)) {
+            if self.is_labels(left) && self.is_labels(right) {
+                return Err(error_at(LABEL_USE, at));
+            }
+            let other = if self.is_labels(left) { right } else { left };
+            let (value, _) = self.expr(other, d)?;
+            return Ok(predicate(
+                &label_exists(&format!("l.name = {value}")),
+                matches!(op, B::NotEq),
+            ));
+        }
         let (l, lo) = self.expr(left, d)?;
         let (r, ro) = self.expr(right, d)?;
         let text = lo == Out::Text || ro == Out::Text;
@@ -1051,6 +1106,17 @@ impl Writer<'_> {
     }
 }
 
+const LABEL_USE: &str = "label is a row's labels: compare it with = != IN LIKE or IS NULL, e.g. label = 'RENT' or label IN ('A', 'B').";
+
+/// SQL that's true when one of row `t`'s labels meets `condition` (on `l.name`, which compares
+/// ignoring case).
+fn label_exists(condition: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM statement_transaction_labels tl JOIN statement_labels l ON l.id = tl.label_id
+                 WHERE tl.transaction_id = t.id AND {condition})"
+    )
+}
+
 /// `sql` as a true/false: a missing result is false, and negated it's true.
 fn predicate(sql: &str, negated: bool) -> (String, Out) {
     let sql = if negated {
@@ -1094,7 +1160,7 @@ mod tests {
 
     #[test]
     fn values_are_bound_never_written_into_the_sql() {
-        let c = ok("type = 'EXP' OR description LIKE \"%uber%\"");
+        let c = ok("label = 'EXP' OR description LIKE \"%uber%\"");
         assert_eq!(c.params, vec![Value::from("EXP"), Value::from("%uber%")]);
         assert!(
             !c.sql.contains("EXP") && !c.sql.contains("uber"),
@@ -1121,20 +1187,20 @@ mod tests {
             "CASE WHEN 1 THEN 1 END = 1",
             "CAST(amount AS TEXT) = '1'",
             "amount > ?",
-            "type = `EXP`",
-            "type = 'A'; DELETE FROM users",
+            "label = `EXP`",
+            "label = 'A'; DELETE FROM users",
             "count(*) > 1",
-            "lower(type) OVER () = 'x'",
+            "lower(label) OVER () = 'x'",
         ] {
             refused(e);
         }
         let err = refused("catgory = 'RENT'");
         assert!(err.message.contains("no field \"catgory\""), "{err}");
         assert_eq!((err.line, err.column), (Some(1), Some(1)));
-        let err = refused("type = 'A' AND frobnicate(type) = 1");
+        let err = refused("label = 'A' AND frobnicate(label) = 1");
         assert!(err.message.contains("frobnicate()"), "{err}");
-        assert_eq!(err.column, Some(16));
-        let err = refused("type = ");
+        assert_eq!(err.column, Some(17));
+        let err = refused("label = ");
         assert!(err.message.starts_with("Can't read it"), "{err}");
         assert!(refused(&"x".repeat(MAX_CHARS + 1))
             .message
@@ -1145,36 +1211,36 @@ mod tests {
     }
 
     #[test]
-    fn renames_follow_into_type_comparisons_only() {
-        let e = "type = 'Fees' OR (type IN (\"fees\", 'Rent') AND description = 'Fees')";
-        assert_eq!(type_names(e), ["Fees", "fees", "Rent"]);
+    fn renames_follow_into_label_comparisons_only() {
+        let e = "label = 'Fees' OR (label IN (\"fees\", 'Rent') AND description = 'Fees')";
+        assert_eq!(label_names(e), ["Fees", "fees", "Rent"]);
         assert_eq!(
-            rename_type(e, "FEES", "O'Charges").as_deref(),
+            rename_label(e, "FEES", "O'Charges").as_deref(),
             Some(
-                "type = 'O''Charges' OR (type IN (\"O'Charges\", 'Rent') AND description = 'Fees')"
+                "label = 'O''Charges' OR (label IN (\"O'Charges\", 'Rent') AND description = 'Fees')"
             )
         );
-        assert_eq!(rename_type(e, "Utilities", "X"), None);
+        assert_eq!(rename_label(e, "Utilities", "X"), None);
         assert_eq!(
-            rename_type("NOT type != 'A''s'", "A's", "B").as_deref(),
-            Some("NOT type != 'B'")
+            rename_label("NOT label != 'A''s'", "A's", "B").as_deref(),
+            Some("NOT label != 'B'")
         );
         // Lines and non-ASCII text before it.
         assert_eq!(
-            rename_type(
-                "description LIKE '%café%'\n  AND type = 'Fees'",
+            rename_label(
+                "description LIKE '%café%'\n  AND label = 'Fees'",
                 "Fees",
                 "Charges"
             )
             .as_deref(),
-            Some("description LIKE '%café%'\n  AND type = 'Charges'")
+            Some("description LIKE '%café%'\n  AND label = 'Charges'")
         );
-        assert!(type_names("type = ").is_empty());
+        assert!(label_names("label = ").is_empty());
     }
 
     #[test]
     fn placeholders_can_be_numbered_for_queries_that_number_theirs() {
-        let c = ok("type IN ('A', 'B') AND amount > 1");
+        let c = ok("label IN ('A', 'B') AND amount > 1");
         assert_eq!(c.sql.matches('?').count(), 3);
         let n = c.numbered_from(4);
         assert!(
@@ -1188,7 +1254,7 @@ mod tests {
         assert_eq!(combine(vec![vec![], vec![]]), None);
         let c = |e: &str| ok(e);
         let both = combine(vec![
-            vec![c("type = 'A'"), c("type = 'B'")],
+            vec![c("label = 'A'"), c("label = 'B'")],
             vec![],
             vec![c("amount > 5")],
         ])
@@ -1205,7 +1271,7 @@ mod tests {
         // Summary fields aren't statement fields, and the other way round.
         assert!(compile("closing < 0", &SUMMARY, DateBasis::Transaction).is_ok());
         assert!(compile("closing < 0", &STATEMENT, DateBasis::Transaction).is_err());
-        assert!(compile("type = 'A'", &SUMMARY, DateBasis::Transaction).is_err());
+        assert!(compile("label = 'A'", &SUMMARY, DateBasis::Transaction).is_err());
         assert!(compile("day() > '2025'", &SUMMARY, DateBasis::Transaction).is_err());
     }
 
@@ -1254,35 +1320,69 @@ mod tests {
             .unwrap();
         db::query(
             "INSERT INTO statement_transactions
-                 (org_id, account_id, txn_id, date, effective_date, amount_cents, description, currency, type, hand_added)
-             VALUES (1, 1, 1, '2025-02-28', NULL, -1500, 'Uber trip', 'ZAR', 'EXP', 0),
-                    (1, 1, 2, '2025-03-01', '2025-02-28', -1000000, 'RENT MARCH', 'ZAR', 'Rent', 0),
-                    (1, 1, 3, '2025-03-02', NULL, 50000, 'Refund', 'ZAR', NULL, 1),
-                    (1, 1, 4, '2026-03-01', NULL, -2000, 'UBER EATS', 'ZAR', 'abc', 0)",
+                 (id, org_id, account_id, txn_id, date, effective_date, amount_cents, description, currency, hand_added)
+             VALUES (1, 1, 1, 1, '2025-02-28', NULL, -1500, 'Uber trip', 'ZAR', 0),
+                    (2, 1, 1, 2, '2025-03-01', '2025-02-28', -1000000, 'RENT MARCH', 'ZAR', 0),
+                    (3, 1, 1, 3, '2025-03-02', NULL, 50000, 'Refund', 'ZAR', 1),
+                    (4, 1, 1, 4, '2026-03-01', NULL, -2000, 'UBER EATS', 'ZAR', 0)",
         )
         .execute(&db)
         .await
         .unwrap();
+        // Uber trip: EXP and Travel; RENT MARCH: Rent; Refund: none; UBER EATS: abc.
+        for sql in [
+            "INSERT INTO statement_labels (id, org_id, name) VALUES (1, 1, 'EXP'), (2, 1, 'Rent'), (3, 1, 'abc'), (4, 1, 'Travel')",
+            "INSERT INTO statement_transaction_labels (transaction_id, label_id) VALUES (1, 1), (1, 4), (2, 2), (4, 3)",
+        ] {
+            db::query(sql).execute(&db).await.unwrap();
+        }
         let t = DateBasis::Transaction;
+        // A row with several labels matches each of them, and isn't "not" any of them.
+        assert_eq!(matching(&db, "label = 'travel'", t).await, ["Uber trip"]);
+        assert_eq!(
+            matching(&db, "label != 'EXP'", t).await,
+            ["RENT MARCH", "Refund", "UBER EATS"]
+        );
+        assert_eq!(
+            matching(&db, "label LIKE 'r%' OR 'ABC' = label", t).await,
+            ["RENT MARCH", "UBER EATS"]
+        );
+        assert_eq!(
+            matching(&db, "label NOT LIKE 'r%' AND label IS NOT NULL", t).await,
+            ["Uber trip", "UBER EATS"]
+        );
+        // label is only compared.
+        for e in [
+            "lower(label) = 'x'",
+            "label || 'x' = 'y'",
+            "label > 'A'",
+            "label = label",
+            "label",
+        ] {
+            assert!(
+                refused(e).message.contains("label is a row's labels"),
+                "{e}"
+            );
+        }
         // Your examples, with || and the year fixed.
         assert_eq!(
-            matching(&db, "type = \"EXP\" OR type == \"ABC\"", t).await,
+            matching(&db, "label = \"EXP\" OR label == \"ABC\"", t).await,
             ["Uber trip", "UBER EATS"]
         );
         assert_eq!(
             matching(&db, "date >= \"2025-03-01\" AND date < \"2026-03-01\"", t).await,
             ["RENT MARCH", "Refund"]
         );
-        // A missing type is "not RENT"; text ignores case.
+        // A missing label is "not RENT"; text ignores case.
         assert_eq!(
-            matching(&db, "type != 'rent'", t).await,
+            matching(&db, "label != 'rent'", t).await,
             ["Uber trip", "Refund", "UBER EATS"]
         );
         assert_eq!(
-            matching(&db, "NOT (type IN ('rent', 'EXP'))", t).await,
+            matching(&db, "NOT (label IN ('rent', 'EXP'))", t).await,
             ["Refund", "UBER EATS"]
         );
-        assert_eq!(matching(&db, "type IS NULL", t).await, ["Refund"]);
+        assert_eq!(matching(&db, "label IS NULL", t).await, ["Refund"]);
         assert_eq!(
             matching(&db, "description LIKE '%uber%'", t).await,
             ["Uber trip", "UBER EATS"]
@@ -1326,7 +1426,7 @@ mod tests {
             ["Refund", "UBER EATS"]
         );
 
-        // What the editor shows as people type.
+        // What the editor shows as people label.
         let c = compile("description LIKE '%uber%'", &STATEMENT, t).unwrap();
         let r = count(&db, 1, &c).await.unwrap();
         assert_eq!((r.valid, r.matches, r.total), (true, Some(2), Some(4)));

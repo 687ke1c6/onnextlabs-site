@@ -509,14 +509,14 @@ struct SendResult {
     /// Rows whose id was already in the tab.
     existing: usize,
     appended: usize,
-    /// Existing rows whose type was overwritten.
+    /// Existing rows whose labels were overwritten.
     updated: usize,
     wrote_header: bool,
     unreadable_ids: usize,
 }
 
 /// POST /api/orgs/{org}/statements/{id}/sheet — sends every row of the saved statement to
-/// the tab: new ids appended, existing ones get their type overwritten (never blanked).
+/// the tab: new ids appended, existing ones get their labels cell overwritten (never blanked).
 async fn send_to_sheet(
     user: CurrentUser,
     State(state): State<Arc<AppState>>,
@@ -561,7 +561,7 @@ async fn send_to_sheet(
                 description: t.description.clone(),
                 amount: format_cents(t.amount_cents),
                 currency: t.currency.clone(),
-                category: t.category.clone(),
+                labels: t.labels.clone(),
                 effective_date: t.effective_date.clone(),
                 hand_added: false,
             })

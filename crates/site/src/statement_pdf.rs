@@ -98,8 +98,8 @@ struct PrintRow {
     date: String,
     effective_date: Option<String>,
     description: String,
-    #[serde(rename = "type")]
-    category: Option<String>,
+    #[serde(deserialize_with = "crate::statement_labels::labels_json")]
+    labels: Vec<String>,
     amount_cents: i64,
     currency: String,
     hand_added: bool,
@@ -513,11 +513,13 @@ async fn rows_in_order(
     account_id: i64,
     ids: &[i64],
 ) -> Result<(Vec<Line>, Option<String>), Response> {
-    let rows: Vec<PrintRow> = db::query_as(
-        "SELECT id, date, effective_date, description, type, amount_cents, currency, hand_added
-         FROM statement_transactions
-         WHERE account_id = ? AND id IN (SELECT value FROM json_each(?))",
-    )
+    let rows: Vec<PrintRow> = db::query_as(concat!(
+        "SELECT t.id, t.date, t.effective_date, t.description, t.amount_cents, t.currency, t.hand_added, ",
+        crate::statement_labels::labels_of_t!(),
+        " AS labels
+         FROM statement_transactions t
+         WHERE t.account_id = ? AND t.id IN (SELECT value FROM json_each(?))"
+    ))
     .bind(account_id)
     .bind(serde_json::to_string(ids).expect("ids serialise"))
     .fetch_all(db)
@@ -535,7 +537,7 @@ async fn rows_in_order(
             date: r.date.clone(),
             effective_date: r.effective_date.clone(),
             description: r.description.clone(),
-            category: r.category.clone(),
+            labels: r.labels.clone(),
             cents: r.amount_cents,
             hand_added: r.hand_added,
         });

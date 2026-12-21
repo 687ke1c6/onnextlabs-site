@@ -110,13 +110,13 @@ pub const BUILTIN_STYLES: [(&str, &str); 16] = [
     ),
     (
         "grid-group",
-        "Their rows just above the repeating row, at the start of each category, when grouped",
+        "Their rows just above the repeating row, at the start of each label, when grouped",
     ),
     ("grid-row", "The repeating rows: the 1st, 3rd, 5th…"),
     ("grid-row-alt", "The repeating rows: the 2nd, 4th, 6th…"),
     (
         "grid-subtotal",
-        "Their rows just below the repeating row, at the end of each category, when grouped",
+        "Their rows just below the repeating row, at the end of each label, when grouped",
     ),
     (
         "grid-total",

@@ -645,11 +645,11 @@ function Editor(props: { id: number; state: AccountState }) {
                   <span class="font-medium">A row with…</span>
                   <span class="font-medium">prints</span>
                   <code>{"{row.…}"}</code>
-                  <span>once for each transaction (one such row; in a summary, {"{category.…}"} for each category)</span>
+                  <span>once for each transaction (one such row; in a summary, {"{label.…}"} for each label)</span>
                   <code>{"{group.…}"}</code>
                   <span>
-                    just above that row: at the start of each category; just below it: at the end of each (subtotals). With these rows, the
-                    transactions are grouped by category
+                    just above that row: at the start of each label; just below it: at the end of each (subtotals). With these rows, the
+                    transactions are grouped by label (a row with several labels prints under each)
                   </span>
                   <span class="text-muted-foreground">neither</span>
                   <span>once, above or below all of them (e.g. the opening balance, totals)</span>
@@ -841,7 +841,7 @@ function Editor(props: { id: number; state: AccountState }) {
                         </div>
                         <Show when={c.key === "balance"}>
                           <span class="pl-[8.5rem] text-xs text-muted-foreground">
-                            Prints only when the bank account has a starting balance and every row in the period is printed (not grouped by category).
+                            Prints only when the bank account has a starting balance and every row in the period is printed (not grouped by label).
                           </span>
                         </Show>
                       </div>
@@ -896,8 +896,8 @@ function Editor(props: { id: number; state: AccountState }) {
                 </label>
               </div>
               <Check
-                label="Group rows by category"
-                hint="A heading for each category, then its rows (no Category or Balance column then)"
+                label="Group rows by label"
+                hint="A heading for each label, then its rows; a row with several labels prints under each (no Labels or Balance column then)"
                 value={s.group_by_type}
                 onChange={(v) => setS("group_by_type", v)}
               />
@@ -977,7 +977,7 @@ function Editor(props: { id: number; state: AccountState }) {
                       disabled={!editable}
                       onChange={(e) => setS("totals", "subtotals", e.currentTarget.checked)}
                     />
-                    Subtotal after each category
+                    Subtotal after each label
                   </label>
                   <div class="min-w-48 flex-1">
                     <Show when={s.totals.subtotals}>
@@ -986,7 +986,7 @@ function Editor(props: { id: number; state: AccountState }) {
                   </div>
                 </div>
                 <Show when={s.totals.subtotals && !s.group_by_type}>
-                  <p class="text-xs text-muted-foreground">Subtotals print only when rows are grouped by category (Table columns).</p>
+                  <p class="text-xs text-muted-foreground">Subtotals print only when rows are grouped by label (Table columns).</p>
                 </Show>
                 <Show when={hasBalance()}>
                   <label class="flex flex-wrap items-center gap-2">
@@ -1003,8 +1003,8 @@ function Editor(props: { id: number; state: AccountState }) {
                 </Show>
                 <div class="border-t border-border pt-3">
                   <Check
-                    label="Totals by category"
-                    hint="A table of rows, money in, out and net for each category, before the transactions"
+                    label="Totals by label"
+                    hint="A table of rows, money in, out and net for each label (a row counts under each of its labels), before the transactions"
                     value={s.show_summary}
                     onChange={(v) => setS("show_summary", v)}
                   />

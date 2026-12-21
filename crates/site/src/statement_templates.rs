@@ -137,7 +137,7 @@ pub struct Settings {
     pub columns: Vec<Column>,
     /// Which totals print, their labels, and how the summary looks.
     pub totals: TotalsOptions,
-    /// The totals by category table.
+    /// The totals by label table.
     pub show_summary: bool,
     pub group_by_type: bool,
     /// How dates print, e.g. `DD MMM YYYY` (`statements_pdf::format_date`).
@@ -476,9 +476,9 @@ struct TemplateList {
     /// The CSS properties a stylesheet can use, with their values.
     style_properties: Vec<Choice>,
     /// The variables of a Markdown template's own `::: transactions` table: each transaction's
-    /// (`row.*`) and each category's when grouped (`group.*`).
+    /// (`row.*`) and each label's when grouped (`group.*`).
     transactions_variables: Vec<Choice>,
-    /// The variables of a Markdown template's own `::: summary` table: each category's.
+    /// The variables of a Markdown template's own `::: summary` table: each label's.
     summary_variables: Vec<Choice>,
     /// What `::: transactions` and `::: summary` alone print, as a table to write out and change.
     transactions_table: &'static str,
@@ -520,7 +520,7 @@ async fn list(
             .chain(vars::GROUP_VARIABLES.iter())
             .map(|&(name, label)| Choice { name, label })
             .collect(),
-        summary_variables: choices(&vars::CATEGORY_VARIABLES),
+        summary_variables: choices(&vars::LABEL_VARIABLES),
         transactions_table: markdown::TRANSACTIONS_TABLE,
         summary_table: markdown::SUMMARY_TABLE,
     }))
@@ -1185,10 +1185,10 @@ fn check_text(mut s: Settings) -> Result<Settings, Response> {
     if !s
         .columns
         .iter()
-        .any(|c| !matches!(c.key, ColumnKey::Balance | ColumnKey::Type))
+        .any(|c| !matches!(c.key, ColumnKey::Balance | ColumnKey::Labels))
     {
         return Err(bad_request(
-            "The table needs a column besides Category and Balance, e.g. Date or Description.",
+            "The table needs a column besides Labels and Balance, e.g. Date or Description.",
         ));
     }
     s.currency_symbol = text(&s.currency_symbol, "currency symbol", 8)?;

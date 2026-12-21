@@ -53,7 +53,7 @@ pub const ROW_VARIABLES: [(&str, &str); 8] = [
         "row.description",
         "Its description (marked * when added by hand)",
     ),
-    ("row.category", "Its category (— without one)"),
+    ("row.labels", "Its labels, comma-separated (— without any)"),
     ("row.amount", "Money in positive, money out negative"),
     (
         "row.debit",
@@ -67,22 +67,22 @@ pub const ROW_VARIABLES: [(&str, &str); 8] = [
 ];
 
 /// The variables of a `::: transactions` table's rows above and below the repeating row, which
-/// group the transactions by category: the category's.
+/// group the transactions by label: the label's.
 pub const GROUP_VARIABLES: [(&str, &str); 5] = [
-    ("group.name", "The category's name"),
+    ("group.name", "The label's name"),
     ("group.count", "How many transactions it has"),
     ("group.in", "Its money in"),
     ("group.out", "Its money out, without its minus sign"),
     ("group.net", "Its money in less money out"),
 ];
 
-/// The variables of a `::: summary` table's repeating row: one category's.
-pub const CATEGORY_VARIABLES: [(&str, &str); 5] = [
-    ("category.name", "The category's name"),
-    ("category.count", "How many transactions it has"),
-    ("category.in", "Its money in"),
-    ("category.out", "Its money out, without its minus sign"),
-    ("category.net", "Its money in less money out"),
+/// The variables of a `::: summary` table's repeating row: one label's.
+pub const LABEL_VARIABLES: [(&str, &str); 5] = [
+    ("label.name", "The label's name"),
+    ("label.count", "How many transactions it has"),
+    ("label.in", "Its money in"),
+    ("label.out", "Its money out, without its minus sign"),
+    ("label.net", "Its money in less money out"),
 ];
 
 /// Why a text can't be filled in.

@@ -2,15 +2,15 @@
 //! (`filter_sql.rs`) in groups, each group belonging to one grid.
 //!
 //! On a grid, toggled filters in one group combine with OR and groups with AND (tax year 2024/25 or
-//! 2025/26, and rent or utilities). The Statement grid's filters work on rows (`type = 'RENT'`,
+//! 2025/26, and rent or utilities). The Statement grid's filters work on rows (`label = 'RENT'`,
 //! `day() >= '2025-03-01'`), the Summary grid's on months (`closing < 0`). The grids send the
 //! toggled filters with their request and the server applies them in SQL; this module keeps the
-//! definitions. They're saved as a whole list, like category rules, and every expression is checked
+//! definitions. They're saved as a whole list, like label rules, and every expression is checked
 //! against its grid's fields when saved.
 //!
-//! A category rename follows into the Statement grid's expressions (`type = 'Old'` becomes
-//! `type = 'New'`, the rest as written), and a category a filter compares `type` with counts as
-//! in use ([`using_type`]).
+//! A label rename follows into the Statement grid's expressions (`label = 'Old'` becomes
+//! `label = 'New'`, the rest as written), and a label a filter compares `label` with counts as
+//! in use ([`using_label`]).
 //!
 //! API: GET (`read-statements`), PUT (`write-statements`).
 
@@ -228,22 +228,22 @@ fn name(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// How many of the org's Statement-grid filters compare `type` with `category` (any case).
-pub async fn using_type(db: &Db, org_id: i64, category: &str) -> db::Result<usize> {
+/// How many of the org's Statement-grid filters compare `label` with `name` (any case).
+pub async fn using_label(db: &Db, org_id: i64, name: &str) -> db::Result<usize> {
     Ok(statement_expressions(db, org_id)
         .await?
         .iter()
         .filter(|(_, e)| {
-            filter_sql::type_names(e)
+            filter_sql::label_names(e)
                 .iter()
-                .any(|n| n.eq_ignore_ascii_case(category))
+                .any(|n| n.eq_ignore_ascii_case(name))
         })
         .count())
 }
 
-/// The org's Statement-grid filters that compare `type` with `old`, rewritten to `new`: (filter id,
+/// The org's Statement-grid filters that compare `label` with `old`, rewritten to `new`: (filter id,
 /// new expression), for a rename to save with the rest.
-pub async fn renamed_type(
+pub async fn renamed_label(
     db: &Db,
     org_id: i64,
     old: &str,
@@ -252,7 +252,7 @@ pub async fn renamed_type(
     Ok(statement_expressions(db, org_id)
         .await?
         .into_iter()
-        .filter_map(|(id, e)| Some((id, filter_sql::rename_type(&e, old, new)?)))
+        .filter_map(|(id, e)| Some((id, filter_sql::rename_label(&e, old, new)?)))
         .collect())
 }
 
@@ -351,7 +351,7 @@ mod tests {
         assert!(refused(vec![group(
             "G",
             Grid::Summary,
-            vec![filter("F", "type = 'RENT'")]
+            vec![filter("F", "label = 'RENT'")]
         )]));
         assert!(refused(vec![group(
             "G",
@@ -361,7 +361,7 @@ mod tests {
         assert!(refused(vec![group(
             "G",
             Grid::Statement,
-            vec![filter("F", "type = ")]
+            vec![filter("F", "label = ")]
         )]));
         assert!(refused(vec![group(
             "G",
@@ -388,10 +388,10 @@ mod tests {
 
     #[test]
     fn what_the_migration_writes_can_be_used() {
-        // Migration 0020's conversions of the old filters.
+        // Migration 0020's conversions of the old filters (with 0022's `type` -> `label`).
         for e in [
             "day() >= '2025-03-01' AND day() < '2026-03-01'",
-            "day() >= '2025-03-01' AND day() <= '2026-02-28' AND type IN ('Rent', 'O''Brien fees')",
+            "day() >= '2025-03-01' AND day() <= '2026-02-28' AND label IN ('Rent', 'O''Brien fees')",
             "(description LIKE '%uber%' OR description LIKE '%50% off%')",
             "amount >= -100.5 AND amount <= 1000.0",
             "true",
@@ -402,16 +402,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn type_uses_and_renames_are_the_statement_grids() {
+    async fn label_uses_and_renames_are_the_statement_grids() {
         let (db, org) = setup().await;
         let groups = validate(vec![
             group(
                 "Kinds",
                 Grid::Statement,
                 vec![
-                    filter("Fees", "type = 'fees' OR description LIKE '%fee%'"),
-                    filter("Not fees", "type NOT IN ('Fees', 'Rent')"),
-                    filter("Rent", "type = 'Rent'"),
+                    filter("Fees", "label = 'fees' OR description LIKE '%fee%'"),
+                    filter("Not fees", "label NOT IN ('Fees', 'Rent')"),
+                    filter("Rent", "label = 'Rent'"),
                 ],
             ),
             group(
@@ -422,15 +422,15 @@ mod tests {
         ])
         .unwrap();
         save(&db, org, &groups).await.unwrap();
-        assert_eq!(using_type(&db, org, "FEES").await.unwrap(), 2);
-        assert_eq!(using_type(&db, org, "Utilities").await.unwrap(), 0);
-        let renamed = renamed_type(&db, org, "Fees", "Charges").await.unwrap();
+        assert_eq!(using_label(&db, org, "FEES").await.unwrap(), 2);
+        assert_eq!(using_label(&db, org, "Utilities").await.unwrap(), 0);
+        let renamed = renamed_label(&db, org, "Fees", "Charges").await.unwrap();
         let expressions: Vec<&str> = renamed.iter().map(|(_, e)| e.as_str()).collect();
         assert_eq!(
             expressions,
             [
-                "type = 'Charges' OR description LIKE '%fee%'",
-                "type NOT IN ('Charges', 'Rent')"
+                "label = 'Charges' OR description LIKE '%fee%'",
+                "label NOT IN ('Charges', 'Rent')"
             ]
         );
     }

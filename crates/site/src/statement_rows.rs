@@ -1,4 +1,4 @@
-//! One statement row: its details, where it came from, its type, and the documents attached to
+//! One statement row: its details, where it came from, its labels, and the documents attached to
 //! it (receipts, invoices...).
 //!
 //! Attached documents are links to the org's existing Documents, many to many. Removing a link
@@ -24,7 +24,8 @@ use crate::{
     documents,
     orgs::Org,
     rbac::{self, Permission},
-    statement_types, AppState,
+    statement_labels::{self, labels_json, labels_of_t},
+    AppState,
 };
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -32,7 +33,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/orgs/{org}/statement-transactions/{id}",
             get(show)
-                .patch(statement_types::set_row_type)
+                .patch(statement_labels::set_row_labels)
                 .delete(crate::statement_splits::delete_row),
         )
         .route(
@@ -57,9 +58,8 @@ struct RowFields {
     amount_cents: i64,
     description: String,
     currency: String,
-    #[serde(rename = "type")]
-    category: Option<String>,
-    type_manual: bool,
+    #[serde(deserialize_with = "labels_json")]
+    labels: Vec<String>,
     effective_date: Option<String>,
     /// Part of a split: the original row's `txn_id` (same account).
     split_of: Option<i64>,
@@ -102,8 +102,8 @@ pub(crate) struct SplitRow {
     pub description: String,
     pub amount_cents: i64,
     pub currency: String,
-    #[serde(rename = "type")]
-    pub category: Option<String>,
+    #[serde(deserialize_with = "labels_json")]
+    pub labels: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -125,21 +125,26 @@ pub(crate) struct RowDetail {
 macro_rules! select_split_row {
     ($tail:literal) => {
         concat!(
-            "SELECT id, txn_id, date, effective_date, description, amount_cents, currency, type
-             FROM statement_transactions ",
+            "SELECT t.id, t.txn_id, t.date, t.effective_date, t.description, t.amount_cents, t.currency,
+                    ",
+            labels_of_t!(),
+            " AS labels
+             FROM statement_transactions t ",
             $tail
         )
     };
 }
 
 pub(crate) async fn detail(state: &AppState, org: &Org, id: i64) -> Result<RowDetail, Response> {
-    let row: RowFields = db::query_as(
+    let row: RowFields = db::query_as(concat!(
         "SELECT t.id, t.txn_id, t.account_id, a.name AS account_name,
                 a.identifier AS account_identifier, t.date, t.amount_cents, t.description, t.currency,
-                t.type, t.type_manual, t.effective_date, t.split_of, t.hand_added, t.updated_at
+                t.effective_date, t.split_of, t.hand_added, t.updated_at, ",
+        labels_of_t!(),
+        " AS labels
          FROM statement_transactions t JOIN statement_accounts a ON a.id = t.account_id
-         WHERE t.id = ? AND t.org_id = ?",
-    )
+         WHERE t.id = ? AND t.org_id = ?"
+    ))
     .bind(id)
     .bind(org.id)
     .fetch_optional(&state.db)
@@ -157,7 +162,7 @@ pub(crate) async fn detail(state: &AppState, org: &Org, id: i64) -> Result<RowDe
     .map_err(db_error)?;
     let (split_parent, splits) = match row.split_of {
         Some(parent) => {
-            let parent = db::query_as(select_split_row!("WHERE account_id = ? AND txn_id = ?"))
+            let parent = db::query_as(select_split_row!("WHERE t.account_id = ? AND t.txn_id = ?"))
                 .bind(row.account_id)
                 .bind(parent)
                 .fetch_optional(&state.db)
@@ -211,7 +216,7 @@ pub(crate) async fn balance_after(db: &Db, id: i64) -> db::Result<Option<i64>> {
 /// The rows of the split of the row `parent` (a `txn_id`) in the account, in the order added.
 pub(crate) async fn split_rows(db: &Db, account_id: i64, parent: i64) -> db::Result<Vec<SplitRow>> {
     db::query_as(select_split_row!(
-        "WHERE account_id = ? AND split_of = ? ORDER BY id"
+        "WHERE t.account_id = ? AND t.split_of = ? ORDER BY t.id"
     ))
     .bind(account_id)
     .bind(parent)

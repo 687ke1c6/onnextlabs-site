@@ -29,7 +29,7 @@ pub struct StatementData {
     pub currency: String,
     /// The statement period (`None` only with no rows and no period given).
     pub period: Option<Period>,
-    /// What was chosen to print, in words (e.g. `Tax year: 2024/25`, `Type: RENT`). Empty: everything.
+    /// What was chosen to print, in words (e.g. `Tax year: 2024/25`, `Label: RENT`). Empty: everything.
     pub selection: Vec<String>,
     pub options: Options,
     /// The logo's asset name (e.g. `logo.png`), if there is one.
@@ -41,8 +41,10 @@ pub struct StatementData {
     /// The account's balance at the start and end of the period, with the currency symbol, if
     /// the account has a starting balance.
     pub balances: Option<Balances>,
+    /// Totals for each label (a row with several labels counts under each), then `No label`.
     pub by_type: Vec<TypeTotal>,
-    /// The rows, in one group (`name: None`) or grouped by type (`options.group_by_type`).
+    /// The rows, in one group (`name: None`) or grouped by label (`options.group_by_type`; a row with
+    /// several labels prints under each).
     pub groups: Vec<Group>,
     /// Some rows were added by hand rather than coming from a bank statement (they're marked).
     pub has_hand_added: bool,
@@ -599,8 +601,9 @@ pub fn format_date(iso: &str, pattern: &str) -> String {
 #[derive(Serialize, Debug, Clone)]
 pub struct Options {
     /// The transaction table's columns, in order. [`build`] leaves out `balance` unless a
-    /// running balance can print, and `type` when grouped by type.
+    /// running balance can print, and the labels column when grouped by label.
     pub columns: Vec<Column>,
+    /// Group the rows by label (stored under its old name).
     pub group_by_type: bool,
     pub summary: bool,
     /// Set by [`build`]: the `balance` column prints (the account has balances, the rows are the
@@ -640,7 +643,7 @@ pub struct TotalsOptions {
     /// A totals row at the end of the transaction table.
     pub table_row: bool,
     pub table_row_label: String,
-    /// A subtotal row after each type, when grouped by type.
+    /// A subtotal row after each label's rows, when grouped by label.
     pub subtotals: bool,
     pub subtotal_label: String,
     /// The first row of the table when a running balance prints.
@@ -673,7 +676,9 @@ pub enum ColumnKey {
     /// The effective date, where it differs from the date.
     EffectiveDate,
     Description,
-    Type,
+    /// The row's labels, comma-separated (stored as `type`, its old name).
+    #[serde(rename = "type")]
+    Labels,
     /// Signed: money in positive, money out negative.
     Amount,
     /// Money out, without its sign.
@@ -694,9 +699,9 @@ pub const COLUMN_KEYS: [(ColumnKey, &str, &str); 8] = [
     ),
     (ColumnKey::Description, "Description", "The description"),
     (
-        ColumnKey::Type,
-        "Category",
-        "The row's category (left out when grouped by category)",
+        ColumnKey::Labels,
+        "Labels",
+        "The row's labels (left out when grouped by label)",
     ),
     (
         ColumnKey::Amount,
@@ -722,7 +727,7 @@ impl ColumnKey {
             ColumnKey::Date => "date",
             ColumnKey::EffectiveDate => "effective_date",
             ColumnKey::Description => "description",
-            ColumnKey::Type => "type",
+            ColumnKey::Labels => "type",
             ColumnKey::Amount => "amount",
             ColumnKey::Debit => "debit",
             ColumnKey::Credit => "credit",
@@ -813,7 +818,7 @@ pub struct Totals {
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct TypeTotal {
-    /// `No type` for rows without one.
+    /// The label, or `No label` for rows without one.
     pub name: String,
     pub count: usize,
     pub money_in: String,
@@ -834,8 +839,8 @@ pub struct RowData {
     pub date: String,
     pub effective_date: Option<String>,
     pub description: String,
-    #[serde(rename = "type")]
-    pub category: Option<String>,
+    /// Its labels, comma-separated; `None` without any.
+    pub labels: Option<String>,
     pub amount: String,
     /// Money out, without its sign; or money in.
     pub debit: Option<String>,
@@ -854,7 +859,8 @@ pub struct Line {
     pub date: String,
     pub effective_date: Option<String>,
     pub description: String,
-    pub category: Option<String>,
+    /// Its labels, each once.
+    pub labels: Vec<String>,
     pub cents: i64,
     pub hand_added: bool,
 }
@@ -904,11 +910,12 @@ pub struct MarkdownSource {
     pub stylesheet: String,
 }
 
-const NO_TYPE: &str = "No category";
+const NO_LABEL: &str = "No label";
 const EVERYTHING: &str = "All transactions in the bank account";
 
-/// The statement for `lines`, in the order given (grouped by type, groups in order of first
-/// appearance, when asked).
+/// The statement for `lines`, in the order given (grouped by label, groups in order of first
+/// appearance with `No label` last, when asked; a row with several labels is in each of their
+/// groups).
 pub fn build(header: Header, lines: &[Line]) -> StatementData {
     let date_format = header.options.date_format.clone();
     let symbol = header.options.currency_symbol.clone();
@@ -933,12 +940,23 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
         });
 
     let mut types: Vec<(String, Vec<&Line>)> = Vec::new();
+    let mut unlabelled: Vec<&Line> = Vec::new();
     for l in lines {
-        let name = l.category.clone().unwrap_or_else(|| NO_TYPE.to_string());
-        match types.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, rows)) => rows.push(l),
-            None => types.push((name, vec![l])),
+        if l.labels.is_empty() {
+            unlabelled.push(l);
         }
+        for name in &l.labels {
+            match types
+                .iter_mut()
+                .find(|(n, _)| n.to_lowercase() == name.to_lowercase())
+            {
+                Some((_, rows)) => rows.push(l),
+                None => types.push((name.clone(), vec![l])),
+            }
+        }
+    }
+    if !unlabelled.is_empty() {
+        types.push((NO_LABEL.to_string(), unlabelled));
     }
     let by_type = types
         .iter()
@@ -961,7 +979,7 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
     let (running_on, grouped) = (options.running_balance, options.group_by_type);
     options.columns.retain(|c| match c.key {
         ColumnKey::Balance => running_on,
-        ColumnKey::Type => !grouped,
+        ColumnKey::Labels => !grouped,
         _ => true,
     });
     let mut running = header.balances.map(|b| b.opening).unwrap_or(0);
@@ -975,7 +993,7 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
                 .filter(|e| **e != l.date)
                 .map(|e| label(e)),
             description: l.description.trim().to_string(),
-            category: l.category.clone(),
+            labels: (!l.labels.is_empty()).then(|| l.labels.join(", ")),
             amount: format_cents(l.cents),
             debit: (l.cents < 0).then(|| format_cents(-l.cents)),
             credit: (l.cents >= 0).then(|| format_cents(l.cents)),
@@ -1146,7 +1164,7 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
 }
 
 /// What a Markdown template's `::: transactions` and `::: summary` tables are filled in from:
-/// `lines`, also by category (`types`), with amounts as figures.
+/// `lines`, also by label (`types`), with amounts as figures.
 fn ledger(
     lines: &[Line],
     types: &[(String, Vec<&Line>)],
@@ -1170,8 +1188,12 @@ fn ledger(
             ("row.effective_date", effective),
             ("row.description", description),
             (
-                "row.category",
-                l.category.clone().unwrap_or_else(|| "—".into()),
+                "row.labels",
+                if l.labels.is_empty() {
+                    "—".into()
+                } else {
+                    l.labels.join(", ")
+                },
             ),
             ("row.amount", format_cents(l.cents)),
             (
@@ -1211,12 +1233,12 @@ fn ledger(
         "group.out",
         "group.net",
     ];
-    const CATEGORY: [&str; 5] = [
-        "category.name",
-        "category.count",
-        "category.in",
-        "category.out",
-        "category.net",
+    const LABEL: [&str; 5] = [
+        "label.name",
+        "label.count",
+        "label.in",
+        "label.out",
+        "label.net",
     ];
     let mut running = balances.map_or(0, |b| b.opening);
     let rows = lines
@@ -1239,9 +1261,9 @@ fn ledger(
                 )
             })
             .collect(),
-        categories: types
+        labels: types
             .iter()
-            .map(|(name, ls)| sums(&CATEGORY, name, ls))
+            .map(|(name, ls)| sums(&LABEL, name, ls))
             .collect(),
         running_balance,
         hand_added: lines.iter().any(|l| l.hand_added),

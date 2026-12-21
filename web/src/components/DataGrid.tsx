@@ -86,6 +86,23 @@ export const pickFilter: FilterFn<any> = (row, id, ticked: string[]) => {
   return ticked.includes(text === "" ? EMPTY : text);
 };
 
+/**
+ * Filter for `pick` columns whose value is a list (e.g. a row's labels): a row matches if any of its
+ * values is ticked, or it has none and `EMPTY` is ticked; none ticked = all rows.
+ */
+export const pickAnyFilter: FilterFn<any> = (row, id, ticked: string[]) => {
+  if (!ticked?.length) return true;
+  const values = (row.getValue<unknown>(id) ?? []) as string[];
+  return values.length === 0 ? ticked.includes(EMPTY) : values.some((v) => ticked.includes(v));
+};
+
+/** Distinct values of every row's list `get`, as options, alphabetical (ignoring case). */
+export function distinctMany<T>(rows: T[], get: (row: T) => string[]) {
+  const values = [...new Set(rows.flatMap(get))];
+  values.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  return values.map((v) => ({ value: v, label: v }));
+}
+
 /** Distinct non-empty values of `get`, as options, in `sort` order (alphabetical by default). */
 export function distinct<T>(rows: T[], get: (row: T) => string | null | undefined, sort?: (a: string, b: string) => number) {
   const values = [...new Set(rows.map(get).filter((v): v is string => !!v))];
