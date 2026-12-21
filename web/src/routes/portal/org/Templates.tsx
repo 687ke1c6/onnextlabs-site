@@ -19,6 +19,7 @@ import {
   formatDate,
   importTemplate,
   type Template,
+  type TemplateKind,
   templateExportUrl,
 } from "~/lib/statements";
 import { cn, settled } from "~/lib/utils";
@@ -28,6 +29,12 @@ import type { AccountState } from "~/routes/portal/org/StatementsShell";
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 const ICON_BUTTON =
   "flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+/** The types of template, for the new template dialog and the list. */
+const KINDS: { kind: TemplateKind; label: string; hint: string }[] = [
+  { kind: "forms", label: "Forms", hint: "A title, blocks of fields and a footer, set up field by field" },
+  { kind: "markdown", label: "Markdown", hint: "The whole statement written as Markdown, with variables, styles and blocks for the table and logo" },
+];
 
 /** A name for a new template or a copy. */
 function NewTemplateDialog(props: {
@@ -39,6 +46,7 @@ function NewTemplateDialog(props: {
   const org = useOrg();
   let dialog!: HTMLDialogElement;
   const [name, setName] = createSignal("");
+  const [kind, setKind] = createSignal<TemplateKind>("forms");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   createEffect(
@@ -47,6 +55,7 @@ function NewTemplateDialog(props: {
       (from) => {
         setError(null);
         setName(from && from !== "new" ? `${from.name} (copy)` : "");
+        setKind("forms");
         if (from) dialog.showModal();
         else if (dialog.open) dialog.close();
       },
@@ -59,7 +68,7 @@ function NewTemplateDialog(props: {
     setError(null);
     try {
       const from = props.from;
-      const t = await createTemplate(org.slug, from === "new" ? { name: name() } : { name: name(), copy_of: from!.id });
+      const t = await createTemplate(org.slug, from === "new" ? { name: name(), kind: kind() } : { name: name(), copy_of: from!.id });
       props.onCreated(t.id);
     } catch (err) {
       setError(errorText(err, "Couldn't create the template."));
@@ -92,6 +101,22 @@ function NewTemplateDialog(props: {
           <span class="text-muted-foreground">Name</span>
           <Input value={name()} onInput={(e) => setName(e.currentTarget.value)} maxLength={100} required placeholder="e.g. Bank style" />
         </label>
+        <Show when={props.from === "new"}>
+          <fieldset class="flex flex-col gap-2 text-sm">
+            <legend class="mb-1.5 text-muted-foreground">Type</legend>
+            <For each={KINDS}>
+              {(k) => (
+                <label class="flex items-start gap-2">
+                  <input type="radio" name="template-kind" class="mt-0.5 h-4 w-4" checked={kind() === k.kind} onChange={() => setKind(k.kind)} />
+                  <span>
+                    {k.label}
+                    <span class="block text-xs text-muted-foreground">{k.hint}</span>
+                  </span>
+                </label>
+              )}
+            </For>
+          </fieldset>
+        </Show>
         <Show when={error()}>
           <p role="alert" class="text-sm text-red-500">{error()}</p>
         </Show>
@@ -213,6 +238,7 @@ export function TemplatesSection(props: { state: AccountState }) {
           <thead class="border-b border-border bg-secondary/30 text-left text-xs text-muted-foreground">
             <tr>
               <th class="px-4 py-2.5 font-medium">Name</th>
+              <th class="px-4 py-2.5 font-medium">Type</th>
               <th class="px-4 py-2.5 font-medium">Changed</th>
               <th class="w-40 px-2 py-2.5">
                 <span class="sr-only">Actions</span>
@@ -232,6 +258,7 @@ export function TemplatesSection(props: { state: AccountState }) {
                       {t.name}
                     </Link>
                   </td>
+                  <td class="px-4 py-2.5 text-muted-foreground">{KINDS.find((k) => k.kind === t.kind)?.label ?? "Forms"}</td>
                   <td class="px-4 py-2.5 text-muted-foreground">{formatDate(t.updated_at)}</td>
                   <td class="px-2 py-1.5">
                     <div class="flex justify-end gap-1">

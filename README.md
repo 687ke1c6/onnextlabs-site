@@ -24,7 +24,10 @@ All settings are env vars (or matching `--flags`; see `cargo run -- --help`). Se
    redirect URI `<PUBLIC_URL>/api/auth/callback/google` for each environment
    (e.g. `http://localhost:5173/api/auth/callback/google` and `https://<your-domain>/api/auth/callback/google`).
    For [Statements](#statements) in Google Sheets, also add `<PUBLIC_URL>/api/statements/google/callback`.
-2. Set `PUBLIC_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
+2. Set `PUBLIC_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`. `PUBLIC_URL` may list several
+   addresses, comma-separated (e.g. `http://localhost:5173,https://dev.example.com`): sign-in
+   comes back to the one the browser is on (matched by host; any other host gets the first), so
+   register both redirect URIs for each. The startup log lists them.
 3. Set `ADMIN_EMAILS` to your Google address. `/login` signs you in and lands on `/portal`.
 
 Signing in alone grants nothing. Access comes from:

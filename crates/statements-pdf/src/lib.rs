@@ -29,11 +29,16 @@ use typst::{
 use typst_layout::PagedDocument;
 
 mod data;
+pub mod markdown;
+pub mod stylesheet;
 pub mod vars;
 pub use data::*;
 
 /// The built-in statement template.
 pub const DEFAULT_TEMPLATE: &str = include_str!("statement.typ");
+
+/// The template Markdown templates print with: it lays out [`StatementData::markdown`].
+pub const MARKDOWN_TEMPLATE: &str = include_str!("markdown.typ");
 
 /// A file the template can read, e.g. `("logo.png", bytes)`, at `/logo.png`.
 pub struct Asset {

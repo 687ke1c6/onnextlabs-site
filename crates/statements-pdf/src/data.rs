@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::vars;
+use crate::{markdown, stylesheet, vars};
 
 /// The statement as the template sees it.
 #[derive(Serialize, Debug, Clone)]
@@ -49,6 +49,9 @@ pub struct StatementData {
     /// The heading row's text colour on its fill: white or black, whichever reads better (`None`
     /// without a fill).
     pub heading_text: Option<String>,
+    /// A Markdown template's text, laid out by `markdown.typ` (only for one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<markdown::Body>,
 }
 
 /// A header field: a label and its value (which may use `{name}` variables), each in its own
@@ -888,6 +891,17 @@ pub struct Header {
     pub logo: Option<String>,
     pub letterhead: Option<Letterhead>,
     pub balances: Option<LedgerBalances>,
+    /// A Markdown template's text and styles (`None`: a Forms template, laid out from the fields
+    /// above).
+    pub markdown: Option<MarkdownSource>,
+}
+
+/// A Markdown template's text and its styles (see [`crate::markdown`], [`crate::stylesheet`]).
+#[derive(Debug, Clone)]
+pub struct MarkdownSource {
+    pub body: String,
+    /// CSS.
+    pub stylesheet: String,
 }
 
 const NO_TYPE: &str = "No category";
@@ -1077,6 +1091,26 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
         .filter(|b| !b.fields.is_empty())
         .collect();
 
+    // Checked when saved; if it still doesn't print, the mistake prints in its place.
+    let markdown = header.markdown.as_ref().map(|m| {
+        let ledger = ledger(lines, &types, header.balances, &label);
+        match stylesheet::parse(&m.stylesheet) {
+            Ok(styles) => markdown::render(&m.body, &styles, &vars, &ledger).unwrap_or_else(|e| {
+                markdown::error_body(
+                    format!("This template's text has a mistake ({e})."),
+                    styles,
+                    &vars,
+                    &ledger,
+                )
+            }),
+            Err(e) => markdown::error_body(
+                format!("This template's styles have a mistake ({e})."),
+                stylesheet::builtin(),
+                &vars,
+                &ledger,
+            ),
+        }
+    });
     let heading_text = options
         .table_heading_color
         .as_deref()
@@ -1107,6 +1141,117 @@ pub fn build(header: Header, lines: &[Line]) -> StatementData {
         groups,
         has_hand_added: lines.iter().any(|l| l.hand_added),
         heading_text,
+        markdown,
+    }
+}
+
+/// What a Markdown template's `::: transactions` and `::: summary` tables are filled in from:
+/// `lines`, also by category (`types`), with amounts as figures.
+fn ledger(
+    lines: &[Line],
+    types: &[(String, Vec<&Line>)],
+    balances: Option<LedgerBalances>,
+    label: &dyn Fn(&str) -> String,
+) -> markdown::Ledger {
+    let running_balance = balances.is_some_and(|b| b.rows_complete);
+    let row = |l: &Line, balance: Option<i64>| -> markdown::VarList {
+        let effective = l
+            .effective_date
+            .as_ref()
+            .filter(|e| **e != l.date)
+            .map(|e| label(e))
+            .unwrap_or_default();
+        let mut description = l.description.trim().to_string();
+        if l.hand_added {
+            description.push_str(" *");
+        }
+        vec![
+            ("row.date", label(&l.date)),
+            ("row.effective_date", effective),
+            ("row.description", description),
+            (
+                "row.category",
+                l.category.clone().unwrap_or_else(|| "—".into()),
+            ),
+            ("row.amount", format_cents(l.cents)),
+            (
+                "row.debit",
+                if l.cents < 0 {
+                    format_cents(-l.cents)
+                } else {
+                    String::new()
+                },
+            ),
+            (
+                "row.credit",
+                if l.cents >= 0 {
+                    format_cents(l.cents)
+                } else {
+                    String::new()
+                },
+            ),
+            ("row.balance", balance.map(format_cents).unwrap_or_default()),
+        ]
+    };
+    let sums =
+        |prefix: &'static [&'static str; 5], name: &str, rows: &[&Line]| -> markdown::VarList {
+            let s = Sums::of(rows.iter().copied());
+            vec![
+                (prefix[0], name.to_string()),
+                (prefix[1], s.count.to_string()),
+                (prefix[2], format_cents(s.money_in)),
+                (prefix[3], format_cents(-s.money_out)),
+                (prefix[4], format_cents(s.money_in + s.money_out)),
+            ]
+        };
+    const GROUP: [&str; 5] = [
+        "group.name",
+        "group.count",
+        "group.in",
+        "group.out",
+        "group.net",
+    ];
+    const CATEGORY: [&str; 5] = [
+        "category.name",
+        "category.count",
+        "category.in",
+        "category.out",
+        "category.net",
+    ];
+    let mut running = balances.map_or(0, |b| b.opening);
+    let rows = lines
+        .iter()
+        .map(|l| {
+            running += l.cents;
+            row(l, running_balance.then_some(running))
+        })
+        .collect();
+    let all = Sums::of(lines.iter());
+    let figure = |cents: Option<i64>| cents.map(format_cents).unwrap_or_default();
+    markdown::Ledger {
+        rows,
+        groups: types
+            .iter()
+            .map(|(name, ls)| {
+                (
+                    sums(&GROUP, name, ls),
+                    ls.iter().map(|l| row(l, None)).collect(),
+                )
+            })
+            .collect(),
+        categories: types
+            .iter()
+            .map(|(name, ls)| sums(&CATEGORY, name, ls))
+            .collect(),
+        running_balance,
+        hand_added: lines.iter().any(|l| l.hand_added),
+        figures: vec![
+            ("balance.opening", figure(balances.map(|b| b.opening))),
+            ("balance.closing", figure(balances.map(|b| b.closing))),
+            ("total.in", format_cents(all.money_in)),
+            ("total.out", format_cents(-all.money_out)),
+            ("total.net", format_cents(all.money_in + all.money_out)),
+        ],
     }
 }
 

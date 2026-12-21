@@ -82,6 +82,7 @@ fn header(group_by_type: bool) -> Header {
         logo: None,
         letterhead: None,
         balances: None,
+        markdown: None,
     }
 }
 
@@ -917,6 +918,8 @@ struct Seen {
     font: String,
     weight: u16,
     italic: bool,
+    /// In points.
+    size: f64,
     /// `#rrggbb`.
     fill: String,
 }
@@ -937,6 +940,7 @@ fn text_styles(frame: &typst::layout::Frame, out: &mut Vec<Seen>) {
                     font: info.family.clone(),
                     weight: info.variant.weight.to_number(),
                     italic: info.variant.style != typst::text::FontStyle::Normal,
+                    size: t.size.to_pt(),
                     fill,
                 });
             }
@@ -1138,4 +1142,248 @@ fn write_pages(dir: &str, name: &str, doc: &PagedDocument) {
             .unwrap();
         std::fs::write(format!("{dir}/{name}-{}.png", i + 1), png).unwrap();
     }
+}
+
+// ---- Markdown templates ----
+
+fn markdown_header(body: &str) -> Header {
+    styled_markdown_header(body, stylesheet::STARTER_CSS)
+}
+
+fn styled_markdown_header(body: &str, css: &str) -> Header {
+    let mut h = bank_header(true);
+    h.markdown = Some(MarkdownSource {
+        body: body.into(),
+        stylesheet: css.into(),
+    });
+    h
+}
+
+const LOGO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#1e3a5f"/></svg>"##;
+
+fn logo_asset() -> Vec<Asset> {
+    vec![Asset {
+        name: "logo.svg".into(),
+        bytes: LOGO_SVG.to_vec(),
+    }]
+}
+
+#[test]
+fn the_markdown_starter_renders_with_a_logo_and_without() {
+    for with_logo in [true, false] {
+        let mut h = markdown_header(markdown::STARTER_BODY);
+        let assets = if with_logo {
+            h.logo = Some("logo.svg".into());
+            logo_asset()
+        } else {
+            vec![]
+        };
+        let data = build(h, &lines_by_date());
+        assert!(data.markdown.is_some());
+        let pdf = render(MARKDOWN_TEMPLATE, &data, assets).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+}
+
+#[test]
+fn every_markdown_block_renders() {
+    let body = "# Title {.accent}\n\n## Sub\n\n### Small\n\n\
+        Text with **bold**, *it*, ~~gone~~, `code`, [a link](https://example.com) and \
+        [{total.in}]{.accent}.  \nNew line {.muted}\n\n\
+        - one\n- two\n  - nested\n\n3. third\n4. fourth\n\n> quoted\n\n```\ncode ::: block\n```\n\n---\n\n\
+        | Col | Amount |\n|---|--:|\n| a | 1.00 |\n\n\
+        ::: columns 2 1\nLeft\n::: next\n::: logo stretch\n:::\n\n\
+        ::: {.panel}\n::: summary\n:::\n::: space 20\n::: pagebreak\n::: transactions\n\
+        ::: footer\nFoot {generated}\n:::\n";
+    for grouped in [false, true] {
+        let mut h = markdown_header(body);
+        h.options.group_by_type = grouped;
+        h.logo = Some("logo.svg".into());
+        let data = build(h, &lines_by_date());
+        let doc = pages(MARKDOWN_TEMPLATE, &data, logo_asset()).unwrap();
+        assert!(doc.pages().len() >= 2, "the page break starts a new page");
+    }
+}
+
+#[test]
+fn markdown_text_takes_its_styles() {
+    let body = "# Statement\n\n\
+        | | |\n|---|--:|\n| Account holder | {account.holder} |\n| Money in | [{total.in}]{.accent} |\n\n\
+        Quiet {.muted}\n\n::: transactions\n";
+    let d = build(markdown_header(body), &lines_by_date());
+    let doc = pages(MARKDOWN_TEMPLATE, &d, vec![]).unwrap();
+    let mut found = Vec::new();
+    text_styles(&doc.pages()[0].frame, &mut found);
+    let of = |needle: &str| {
+        found
+            .iter()
+            .find(|t| t.text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} isn't on the page"))
+    };
+    assert!(of("Statement").weight > 500, "# is the title style: bold");
+    assert_eq!(of("Account holder").fill, MUTED, "the label column");
+    assert_eq!(of("Mr J Smith").fill, "#000000", "the value column");
+    let accent = of("42,726.16");
+    assert!(
+        accent.fill == "#1f3b57" && accent.weight > 500,
+        "the accent span"
+    );
+    assert!(
+        !found.iter().any(|t| t.text.contains('[')),
+        "a span's brackets don't print"
+    );
+    assert_eq!(of("Quiet").fill, MUTED);
+}
+
+#[test]
+fn the_stylesheet_changes_built_in_styles_and_the_body_reaches_the_footer() {
+    let css = ".body { font-family: \"Liberation Sans\"; }\n\
+        .title { color: #1f3b57; }\n\
+        .note { font-style: italic; }";
+    let body = "# Statement\n\n## Details\n\nA [note]{.note} here.\n\n::: footer\nFoot text\n:::\n";
+    let d = build(styled_markdown_header(body, css), &lines_by_date());
+    let doc = pages(MARKDOWN_TEMPLATE, &d, vec![]).unwrap();
+    let mut found = Vec::new();
+    text_styles(&doc.pages()[0].frame, &mut found);
+    let of = |needle: &str| {
+        found
+            .iter()
+            .find(|t| t.text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} isn't on the page"))
+    };
+    let title = of("Statement");
+    assert!(
+        title.fill == "#1f3b57" && title.weight > 500,
+        "colour added, still bold"
+    );
+    assert!(title.size > 16.0, "and still the title's size");
+    assert!(
+        of("note").italic && of("note").size == 9.5,
+        "a span keeps what's around it"
+    );
+    for t in ["Statement", "Details", "Foot text", "Prepared by"] {
+        assert!(
+            of(t).font.contains("Liberation Sans"),
+            "{t}: {}",
+            of(t).font
+        );
+    }
+}
+
+#[test]
+fn a_markdown_mistake_prints_in_place_of_the_text() {
+    for (body, css, says) in [
+        (
+            "Hello {nobody}",
+            stylesheet::STARTER_CSS,
+            "text has a mistake",
+        ),
+        (
+            "Hello",
+            ".a { colour: #000 }",
+            "styles have a mistake (line 1",
+        ),
+    ] {
+        let d = build(styled_markdown_header(body, css), &lines_by_date());
+        let doc = pages(MARKDOWN_TEMPLATE, &d, vec![]).unwrap();
+        let mut found = Vec::new();
+        text_styles(&doc.pages()[0].frame, &mut found);
+        let all: String = found
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(all.contains(says), "{all}");
+    }
+}
+
+/// A grouped table of the template's own: its group rows, banded rows, own row styles, the
+/// note about hand-added rows, and fills where the styles say.
+const OWN_GRID: &str = "# Statement\n\n::: transactions\n\
+    | Date | Description | Amount | {.grid-heading}\n\
+    |------|-------------|-------:|\n\
+    | {group.name} | | |\n\
+    | {row.date} | {row.description} | {row.amount} | {.grid-row .grid-row-alt}\n\
+    | Subtotal | | {group.net} | {.grid-subtotal}\n\
+    | **Total** | | **{total.net}** | {.grid-total}\n\
+    :::\n";
+
+#[test]
+fn a_markdown_table_of_its_own_prints_grouped_and_banded() {
+    let css = format!(
+        "{}\n.grid-row-alt {{ background-color: #eeeeee; }}\n.grid-subtotal {{ font-style: italic; }}",
+        stylesheet::STARTER_CSS
+    );
+    let d = build(styled_markdown_header(OWN_GRID, &css), &lines_by_date());
+    let doc = pages(MARKDOWN_TEMPLATE, &d, vec![]).unwrap();
+    let mut found = Vec::new();
+    for p in doc.pages() {
+        text_styles(&p.frame, &mut found);
+    }
+    let all: String = found
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for want in [
+        "BOND REPAYMENT",
+        "RENT",
+        "UTILITIES",
+        "Subtotal",
+        "Total",
+        "Added by hand",
+        "(Split) TENANT RENT *",
+    ] {
+        assert!(all.contains(want), "{want} isn't printed: {all}");
+    }
+    assert!(
+        found
+            .iter()
+            .any(|t| t.text.contains("Subtotal") && t.italic),
+        "the subtotal rows' style"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|t| t.text == "Date" && t.fill == "#ffffff"),
+        "the heading in grid-heading"
+    );
+    let mut fills = std::collections::HashSet::new();
+    fn shapes(frame: &typst::layout::Frame, out: &mut std::collections::HashSet<String>) {
+        use typst::layout::FrameItem;
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Shape(s, _) => {
+                    if let Some(typst::visualize::Paint::Solid(c)) = &s.fill {
+                        out.insert(c.to_hex().to_string());
+                    }
+                }
+                FrameItem::Group(g) => shapes(&g.frame, out),
+                _ => {}
+            }
+        }
+    }
+    shapes(&doc.pages()[0].frame, &mut fills);
+    assert!(
+        fills.contains("#eeeeee") && fills.contains("#1f3b57"),
+        "{fills:?}"
+    );
+}
+
+/// Writes PNGs of the Markdown starter to `PREVIEW_DIR`, to look at.
+#[test]
+#[ignore]
+fn markdown_preview() {
+    let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+    let mut h = markdown_header(markdown::STARTER_BODY);
+    h.logo = Some("logo.svg".into());
+    let doc = pages(MARKDOWN_TEMPLATE, &build(h, &lines_by_date()), logo_asset()).unwrap();
+    write_pages(&dir, "markdown-starter", &doc);
+    let doc = pages(
+        MARKDOWN_TEMPLATE,
+        &build(markdown_header(OWN_GRID), &lines_by_date()),
+        vec![],
+    )
+    .unwrap();
+    write_pages(&dir, "markdown-own-grid", &doc);
 }

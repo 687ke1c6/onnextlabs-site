@@ -1,7 +1,13 @@
 //! Statement templates: how statements print as PDF. They belong to the org, and any account
 //! prints with any of them; the print dialog picks one (the account remembers the last).
 //!
-//! A template sets the statement's text (title, subtitle, header fields, footer: all may use
+//! There are two types ([`TemplateKind`]), picked when a template is made. A Forms template lays
+//! the statement out from the settings below. A Markdown template is written as Markdown instead
+//! (its `body`, with named styles in its CSS `stylesheet`: see `statements_pdf::markdown` and
+//! `statements_pdf::stylesheet`), and shares the page, logo,
+//! letterhead, table and format settings.
+//!
+//! A Forms template sets the statement's text (title, subtitle, header fields, footer: all may use
 //! `{name}` variables, checked here when saved) and how each piece of it looks, the header fields'
 //! and summary's blocks, a logo (an image in Documents), a letterhead (a PDF in Documents drawn
 //! behind the pages, on every page or the first only), margins, which columns and sections print,
@@ -28,7 +34,9 @@ use axum::{
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use statements_pdf::{vars, Column, ColumnKey, Field, FieldBlock, TextStyles, TotalsOptions};
+use statements_pdf::{
+    markdown, stylesheet, vars, Column, ColumnKey, Field, FieldBlock, TextStyles, TotalsOptions,
+};
 
 use crate::{
     api::{bad_request, db_error, error, not_found},
@@ -55,6 +63,8 @@ const MAX_BLOCKS: usize = 8;
 const MAX_FIELDS: usize = 20;
 const MAX_COLUMN_LABEL: usize = 40;
 const STANDARD: &str = "Standard";
+/// Longest Markdown template text, in characters.
+const MAX_BODY: usize = 20_000;
 
 /// The columns a [`Row`] is read from.
 const COLUMNS: &str = "id, name, title, subtitle, blocks, footer, logo_document_id,
@@ -62,7 +72,7 @@ const COLUMNS: &str = "id, name, title, subtitle, blocks, footer, logo_document_
                        margin_bottom_mm, margin_left_mm, margin_right_mm, columns, totals,
                        show_summary, group_by_type, date_format, font, logo_position,
                        logo_keep_aspect, table_heading_color, table_shading_color, text_styles,
-                       currency_symbol, updated_at";
+                       currency_symbol, kind, body, stylesheet, updated_at";
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -84,10 +94,33 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
 }
 
+/// How a template lays the statement out.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TemplateKind {
+    /// From its settings: title, field blocks, footer (statement.typ).
+    #[default]
+    Forms,
+    /// From its Markdown text and named styles (markdown.typ).
+    Markdown,
+}
+
+impl TemplateKind {
+    fn name(self) -> &'static str {
+        match self {
+            TemplateKind::Forms => "forms",
+            TemplateKind::Markdown => "markdown",
+        }
+    }
+}
+
 /// What a template sets (everything but its id).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Settings {
     pub name: String,
+    /// Set when it's made; saving doesn't change it.
+    #[serde(default)]
+    pub kind: TemplateKind,
     pub title: String,
     pub subtitle: String,
     /// Blocks of label / value rows near the top, one under the other.
@@ -123,6 +156,12 @@ pub struct Settings {
     /// How the title, subtitle and footer look, and the table's text sizes.
     pub text_styles: TextStyles,
     pub currency_symbol: String,
+    /// A Markdown template's text (statements_pdf::markdown); '' for Forms.
+    #[serde(default)]
+    pub body: String,
+    /// A Markdown template's named styles, as CSS (statements_pdf::stylesheet); '' for Forms.
+    #[serde(default)]
+    pub stylesheet: String,
 }
 
 impl Settings {
@@ -130,6 +169,7 @@ impl Settings {
     pub fn new(name: &str) -> Settings {
         Settings {
             name: name.into(),
+            kind: TemplateKind::Forms,
             title: "Statement".into(),
             subtitle: "{account.name}".into(),
             blocks: statements_pdf::starter_blocks(),
@@ -153,6 +193,19 @@ impl Settings {
             table_shading_color: Some("#f5f5f5".into()),
             text_styles: statements_pdf::starter_text_styles(),
             currency_symbol: "R".into(),
+            body: String::new(),
+            stylesheet: String::new(),
+        }
+    }
+
+    /// A new Markdown template's settings: the starter text and styles, and a new template's
+    /// page, table and formats.
+    pub fn markdown(name: &str) -> Settings {
+        Settings {
+            kind: TemplateKind::Markdown,
+            body: markdown::STARTER_BODY.into(),
+            stylesheet: stylesheet::STARTER_CSS.into(),
+            ..Settings::new(name)
         }
     }
 }
@@ -193,6 +246,9 @@ struct Row {
     table_shading_color: Option<String>,
     text_styles: String,
     currency_symbol: String,
+    kind: String,
+    body: String,
+    stylesheet: String,
     updated_at: String,
 }
 
@@ -202,6 +258,11 @@ impl From<Row> for Template {
             id: r.id,
             settings: Settings {
                 name: r.name,
+                kind: if r.kind == "markdown" {
+                    TemplateKind::Markdown
+                } else {
+                    TemplateKind::Forms
+                },
                 title: r.title,
                 subtitle: r.subtitle,
                 blocks: serde_json::from_str(&r.blocks).unwrap_or_default(),
@@ -225,6 +286,8 @@ impl From<Row> for Template {
                 table_shading_color: r.table_shading_color,
                 text_styles: serde_json::from_str(&r.text_styles).unwrap_or_default(),
                 currency_symbol: r.currency_symbol,
+                body: r.body,
+                stylesheet: r.stylesheet,
             },
             updated_at: r.updated_at,
         }
@@ -307,8 +370,8 @@ async fn insert(
               letterhead_document_id, letterhead_every_page, margin_top_mm, margin_bottom_mm,
               margin_left_mm, margin_right_mm, columns, totals, show_summary, group_by_type,
               date_format, font, logo_position, logo_keep_aspect, table_heading_color,
-              table_shading_color, text_styles, currency_symbol)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              table_shading_color, text_styles, currency_symbol, kind, body, stylesheet)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id"
     )))
     .bind(org_id)
@@ -336,6 +399,9 @@ async fn insert(
     .bind(&s.table_shading_color)
     .bind(serde_json::to_string(&s.text_styles).expect("text styles serialise"))
     .bind(&s.currency_symbol)
+    .bind(s.kind.name())
+    .bind(&s.body)
+    .bind(&s.stylesheet)
     .fetch_optional(db)
     .await
 }
@@ -401,6 +467,22 @@ struct TemplateList {
     fonts: Vec<Choice>,
     /// Where a logo can go.
     logo_positions: Vec<Choice>,
+    /// Markdown templates' `:::` blocks (`name` how it's written, `label` what it does).
+    markdown_blocks: Vec<Choice>,
+    /// The styles every Markdown template has, with what uses them.
+    builtin_styles: Vec<Choice>,
+    /// How the built-in styles look unless a template's stylesheet says otherwise (CSS).
+    builtin_css: &'static str,
+    /// The CSS properties a stylesheet can use, with their values.
+    style_properties: Vec<Choice>,
+    /// The variables of a Markdown template's own `::: transactions` table: each transaction's
+    /// (`row.*`) and each category's when grouped (`group.*`).
+    transactions_variables: Vec<Choice>,
+    /// The variables of a Markdown template's own `::: summary` table: each category's.
+    summary_variables: Vec<Choice>,
+    /// What `::: transactions` and `::: summary` alone print, as a table to write out and change.
+    transactions_table: &'static str,
+    summary_table: &'static str,
 }
 
 /// GET /api/orgs/{org}/statement-templates
@@ -429,6 +511,18 @@ async fn list(
         date_tokens: choices(&statements_pdf::DATE_TOKENS),
         fonts: choices(&statements_pdf::FONTS),
         logo_positions: choices(&statements_pdf::LOGO_POSITIONS),
+        markdown_blocks: choices(&markdown::BLOCKS),
+        builtin_styles: choices(&stylesheet::BUILTIN_STYLES),
+        builtin_css: stylesheet::BUILTIN_CSS,
+        style_properties: choices(&stylesheet::PROPERTIES),
+        transactions_variables: vars::ROW_VARIABLES
+            .iter()
+            .chain(vars::GROUP_VARIABLES.iter())
+            .map(|&(name, label)| Choice { name, label })
+            .collect(),
+        summary_variables: choices(&vars::CATEGORY_VARIABLES),
+        transactions_table: markdown::TRANSACTIONS_TABLE,
+        summary_table: markdown::SUMMARY_TABLE,
     }))
 }
 
@@ -452,6 +546,9 @@ struct CreateBody {
     /// Start from a copy of this template rather than a new template's settings.
     #[serde(default)]
     copy_of: Option<i64>,
+    /// A new template's type (a copy keeps its original's).
+    #[serde(default)]
+    kind: TemplateKind,
 }
 
 /// POST /api/orgs/{org}/statement-templates — a new template, or a copy of another. Returns it.
@@ -470,7 +567,10 @@ async fn create(
                 .ok_or_else(|| not_found("Template not found."))?
                 .settings
         }
-        None => Settings::new(""),
+        None => match body.kind {
+            TemplateKind::Forms => Settings::new(""),
+            TemplateKind::Markdown => Settings::markdown(""),
+        },
     };
     s.name = body.name;
     let s = check(&state.db, org.id, s).await?;
@@ -494,10 +594,15 @@ async fn save(
     Json(body): Json<Settings>,
 ) -> Result<Json<TemplateView>, Response> {
     let org = rbac::authorize(&state.db, &user, &slug, Permission::WriteStatements).await?;
-    find(&state.db, org.id, id)
+    let stored = find(&state.db, org.id, id)
         .await
         .map_err(db_error)?
         .ok_or_else(|| not_found("Template not found."))?;
+    // Its type stays what it was made as.
+    let body = Settings {
+        kind: stored.settings.kind,
+        ..body
+    };
     let s = check(&state.db, org.id, body).await?;
     if let Some(doc) = s.letterhead_document_id {
         // Read it now, so a PDF that can't be used is turned away here rather than at printing.
@@ -511,7 +616,7 @@ async fn save(
              columns = ?, totals = ?, show_summary = ?, group_by_type = ?,
              date_format = ?, font = ?, logo_position = ?, logo_keep_aspect = ?,
              table_heading_color = ?, table_shading_color = ?, text_styles = ?,
-             currency_symbol = ?,
+             currency_symbol = ?, body = ?, stylesheet = ?,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?",
     )
@@ -539,6 +644,8 @@ async fn save(
     .bind(&s.table_shading_color)
     .bind(serde_json::to_string(&s.text_styles).expect("text styles serialise"))
     .bind(&s.currency_symbol)
+    .bind(&s.body)
+    .bind(&s.stylesheet)
     .bind(id)
     .execute(&state.db)
     .await
@@ -1131,7 +1238,25 @@ fn check_text(mut s: Settings) -> Result<Settings, Response> {
             )));
         }
     }
+    if s.kind == TemplateKind::Markdown {
+        check_markdown(&mut s)?;
+    }
     Ok(s)
+}
+
+/// A Markdown template's stylesheet and its text (it prints with its styles: see
+/// `statements_pdf::markdown::check`).
+fn check_markdown(s: &mut Settings) -> Result<(), Response> {
+    if s.body.chars().count() > MAX_BODY {
+        return Err(bad_request(&format!(
+            "The text can be at most {MAX_BODY} characters."
+        )));
+    }
+    s.body = s.body.replace("\r\n", "\n");
+    s.stylesheet = s.stylesheet.replace("\r\n", "\n");
+    let styles = stylesheet::parse(&s.stylesheet)
+        .map_err(|e| bad_request(&format!("In the styles, {e}.")))?;
+    markdown::check(&s.body, &styles).map_err(|e| bad_request(&format!("In the text, {e}.")))
 }
 
 /// The image type of a logo file, from its name.
@@ -1524,6 +1649,89 @@ mod tests {
         .unwrap();
         assert_eq!(with.logo.unwrap().filename, "logo.png");
         assert!(with.letterhead.is_none());
+    }
+
+    #[tokio::test]
+    async fn markdown_templates_round_trip_and_export() {
+        let db = db::test_db().await;
+        let a = org(&db, "a").await;
+        let s = check_text(Settings::markdown("Letter")).unwrap();
+        assert_eq!(s.kind, TemplateKind::Markdown);
+        let id = insert(&db, a, &s, false).await.unwrap().unwrap();
+        assert_eq!(find(&db, a, id).await.unwrap().unwrap().settings, s);
+        // Through a file and back: still Markdown, its text and styles with it.
+        let back = serde_json::from_str::<TemplateFile>(
+            &serde_json::to_string(&TemplateFile::of(s.clone())).unwrap(),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(
+            (back.kind, &back.body, &back.stylesheet),
+            (s.kind, &s.body, &s.stylesheet)
+        );
+        // An older file, from before there were types, is Forms.
+        let old: TemplateFile = serde_json::from_value(serde_json::json!({
+            "kind": FILE_KIND, "version": 1, "template": { "name": "Old" }
+        }))
+        .unwrap();
+        assert_eq!(old.settings().unwrap().kind, TemplateKind::Forms);
+    }
+
+    #[test]
+    fn markdown_text_and_styles_are_checked() {
+        let bad = |f: fn(&mut Settings)| {
+            let mut s = Settings::markdown("M");
+            f(&mut s);
+            check_text(s).is_err()
+        };
+        assert!(!bad(|_| {}));
+        assert!(bad(|s| s.body = "Hello {nobody}".into()));
+        assert!(bad(|s| s.body = "::: nope".into()));
+        assert!(bad(|s| s.body = "Hi {.nostyle}".into()));
+        // A table of its own after ::: transactions or ::: summary.
+        assert!(!bad(|s| {
+            s.body = format!(
+                "::: transactions\n{}:::\n\n::: summary\n{}:::",
+                markdown::TRANSACTIONS_TABLE,
+                markdown::SUMMARY_TABLE
+            )
+        }));
+        assert!(bad(
+            |s| s.body = "::: transactions\n| A |\n|---|\n| x |\n:::".into()
+        ));
+        assert!(bad(|s| s.body = "Paid {row.date}".into()));
+        assert!(bad(|s| s.body = "x".repeat(MAX_BODY + 1)));
+        assert!(bad(|s| s.stylesheet = ".Body Text { color: #000 }".into()));
+        assert!(bad(|s| s.stylesheet.push_str(".accent { color: blue }")));
+        assert!(bad(|s| s.stylesheet.push_str(".panel { padding: 99pt }")));
+        assert!(bad(
+            |s| s.stylesheet = "x".repeat(statements_pdf::stylesheet::MAX_STYLESHEET + 1)
+        ));
+        // A style the text uses has to be in the stylesheet (or built in).
+        assert!(bad(|s| s.stylesheet = String::new()));
+        assert!(!bad(|s| s.body = "# Hi {.muted}".into()));
+        // The error says it's the styles, and names the line.
+        let mut s = Settings::markdown("M");
+        s.stylesheet = ".a {\r\n  colour: #000;\r\n}".into();
+        let e = check_text(s).unwrap_err();
+        let body = futures_util::FutureExt::now_or_never(axum::body::to_bytes(e.into_body(), 1000))
+            .unwrap()
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("In the styles, line 2"), "{body}");
+        // The error names the line.
+        let mut s = Settings::markdown("M");
+        s.body = "ok\r\n\r\n{nobody}".into();
+        let e = check_text(s).unwrap_err();
+        let body = futures_util::FutureExt::now_or_never(axum::body::to_bytes(e.into_body(), 1000))
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("line 3"));
+        // A Forms template's text isn't looked at.
+        let mut s = Settings::new("F");
+        s.body = "{nobody}".into();
+        assert!(check_text(s).is_ok());
     }
 
     #[test]

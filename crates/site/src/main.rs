@@ -13,6 +13,7 @@ mod delete_impact;
 mod documents;
 mod filter_sql;
 mod orgs;
+mod public_url;
 mod rate_limit;
 mod rbac;
 mod statement_accounts;
@@ -110,8 +111,9 @@ struct Args {
     #[arg(long, env = "ALTCHA_HMAC_KEY", hide_env_values = true)]
     altcha_hmac_key: Option<String>,
 
-    /// Public origin of the site, e.g. https://onnextlabs.xyz (http://localhost:5173 in dev).
-    /// Used to build OAuth redirect URLs; https here also marks cookies Secure.
+    /// Public origin(s) of the site, comma-separated, e.g. https://onnextlabs.xyz, or
+    /// http://localhost:5173,https://dev.onnextlabs.xyz in dev. OAuth redirect URLs use the one
+    /// the browser is on (by its host; others get the first). An https one marks cookies Secure.
     #[arg(long, env = "PUBLIC_URL")]
     public_url: Option<String>,
 
@@ -235,23 +237,35 @@ async fn main() {
     } else {
         tracing::info!("admin emails: {}", admin_emails.join(", "));
     }
+    let public_urls = match args
+        .public_url
+        .as_deref()
+        .map(public_url::PublicUrls::parse)
+    {
+        Some(Ok(urls)) => Some(urls),
+        Some(Err(e)) => {
+            tracing::error!("{e}; Google sign-in and Sheets disabled");
+            None
+        }
+        None => None,
+    };
     let sheets = match (
-        args.public_url.as_deref(),
+        public_urls.clone(),
         args.google_client_id.as_deref(),
         args.google_client_secret.as_deref(),
     ) {
-        (Some(url), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
-            let s = statements_google::SheetsAuth::new(id.to_owned(), secret.to_owned(), url);
+        (Some(urls), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+            let s = statements_google::SheetsAuth::new(id.to_owned(), secret.to_owned(), urls);
             tracing::info!(
-                "Google Sheets for statements enabled; redirect URI {}",
-                s.redirect_uri()
+                "Google Sheets for statements enabled; redirect URIs {}",
+                s.redirect_uris().join(", ")
             );
             Some(s)
         }
         _ => None,
     };
     let auth = build_auth(
-        args.public_url.as_deref(),
+        public_urls,
         args.google_client_id,
         args.google_client_secret,
         admin_emails,
@@ -383,17 +397,22 @@ async fn main() {
 /// Sign-in providers from config. Missing settings just disable sign-in (logged), so the
 /// rest of the site still runs.
 fn build_auth(
-    public_url: Option<&str>,
+    public_urls: Option<public_url::PublicUrls>,
     google_id: Option<String>,
     google_secret: Option<String>,
     admin_emails: Vec<String>,
 ) -> auth::Auth {
     let mut providers = Vec::new();
-    match (public_url, google_id, google_secret) {
-        (Some(url), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
-            match auth::Provider::new("google", "https://accounts.google.com", id, secret, url) {
+    match (&public_urls, google_id, google_secret) {
+        (Some(urls), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+            match auth::Provider::new("google", "https://accounts.google.com", id, secret) {
                 Ok(p) => {
-                    tracing::info!("Google sign-in enabled; redirect URI {}", p.redirect_url());
+                    let redirects: Vec<String> =
+                        urls.all().iter().map(|o| p.redirect_url(o)).collect();
+                    tracing::info!(
+                        "Google sign-in enabled; redirect URIs {}",
+                        redirects.join(", ")
+                    );
                     providers.push(p);
                 }
                 Err(e) => tracing::error!("Google sign-in disabled: {e}"),
@@ -406,8 +425,7 @@ fn build_auth(
             "Google sign-in disabled: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set"
         ),
     }
-    let secure = public_url.is_some_and(|u| u.starts_with("https://"));
-    auth::Auth::new(providers, admin_emails, secure)
+    auth::Auth::new(providers, admin_emails, public_urls)
 }
 
 async fn api_not_found() -> (StatusCode, Json<Value>) {

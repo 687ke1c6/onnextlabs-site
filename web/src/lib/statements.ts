@@ -579,9 +579,14 @@ export type TotalsOptions = {
 /** Which date decides the period, the balances and the running balance's order. */
 export type DateBasis = "transaction" | "effective";
 
+/** How a template lays a statement out: from its settings (Forms), or from its Markdown text. */
+export type TemplateKind = "forms" | "markdown";
+
 /** How statements print: one of the org's templates (any account can print with any of them). */
 export type TemplateSettings = {
   name: string;
+  /** Set when it's made; saving doesn't change it. */
+  kind: TemplateKind;
   /** Title, subtitle, footer and field blocks can use `{name}` variables. */
   title: string;
   subtitle: string;
@@ -620,6 +625,10 @@ export type TemplateSettings = {
   text_styles: TextStyles;
   /** Before balances and totals, e.g. `R`. */
   currency_symbol: string;
+  /** A Markdown template's text (Markdown, variables, `{.style}`s and `:::` blocks); "" for Forms. */
+  body: string;
+  /** A Markdown template's named styles, as CSS: `.name { property: value; }` (statements-pdf stylesheet.rs); "" for Forms. */
+  stylesheet: string;
 };
 
 export type Template = TemplateSettings & { id: number; updated_at: string };
@@ -641,6 +650,85 @@ export type TemplateList = {
   fonts: Choice[];
   /** Where a logo can go. */
   logo_positions: Choice[];
+  /** Markdown templates' `:::` blocks: `name` how it's written, `label` what it does. */
+  markdown_blocks: Choice[];
+  /** The styles every Markdown template has, with what uses them. */
+  builtin_styles: Choice[];
+  /** How the built-in styles look unless a template's stylesheet says otherwise (CSS). */
+  builtin_css: string;
+  /** The CSS properties a stylesheet can use: `name` the property, `label` its values. */
+  style_properties: Choice[];
+  /** The variables of a Markdown template's own `::: transactions` table (`row.*`, `group.*`). */
+  transactions_variables: Choice[];
+  /** The variables of a Markdown template's own `::: summary` table (`category.*`). */
+  summary_variables: Choice[];
+  /** What `::: transactions` and `::: summary` alone print, as a table to write out and change. */
+  transactions_table: string;
+  summary_table: string;
+};
+
+/**
+ * A Markdown template's text with `::: <block>` written out as `table` (followed by `:::`), so it
+ * can be changed: the first `::: <block>` standing alone is replaced; without one, the block and
+ * its table go in on their own lines at `cursor`. `cursor` is where the cursor goes after.
+ */
+export const writeOutTable = (text: string, block: "transactions" | "summary", table: string, cursor: number): { text: string; cursor: number } => {
+  const written = `::: ${block}\n${table.endsWith("\n") ? table : `${table}\n`}:::`;
+  const lines = text.split("\n");
+  const alone = lines.findIndex(
+    (l, i) => l.trim() === `::: ${block}` && !(lines.slice(i + 1).find((n) => n.trim() !== "") ?? "").trimStart().startsWith("|"),
+  );
+  if (alone >= 0) {
+    const start = lines.slice(0, alone).join("\n").length + (alone > 0 ? 1 : 0);
+    const out = text.slice(0, start) + written + text.slice(start + lines[alone].length);
+    return { text: out, cursor: start + written.length };
+  }
+  const before = text.slice(0, cursor);
+  const lead = before === "" || before.endsWith("\n") ? "" : "\n";
+  const after = text.slice(cursor);
+  const trail = after.startsWith("\n") ? "" : "\n";
+  const insert = `${lead}${written}${trail}`;
+  return { text: before + insert + after, cursor: cursor + insert.length };
+};
+
+/**
+ * A Markdown template's text with style `name` applied where the cursor or selection is, in the
+ * one form that fits (statements-pdf markdown.rs): text selected on one line becomes
+ * `[text]{.name}`; lines selected go inside `::: {.name}` … `:::`; on an empty line, an empty
+ * `::: {.name}` block; otherwise the line the cursor is on gets `{.name}` at its end (in place of
+ * a style already there). `cursor` is where the cursor goes after.
+ */
+export const applyStyle = (text: string, start: number, end: number, name: string): { text: string; cursor: number } => {
+  const tag = `{.${name}}`;
+  const selected = text.slice(start, end);
+  if (selected.trim() !== "" && !selected.includes("\n")) {
+    const out = text.slice(0, start) + `[${selected}]${tag}` + text.slice(end);
+    return { text: out, cursor: start + selected.length + tag.length + 2 };
+  }
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  if (selected.includes("\n")) {
+    const lineEnd = text.indexOf("\n", Math.max(end - 1, start));
+    const to = lineEnd < 0 ? text.length : lineEnd;
+    const block = `::: ${tag}\n${text.slice(lineStart, to)}\n:::`;
+    return { text: text.slice(0, lineStart) + block + text.slice(to), cursor: lineStart + block.length };
+  }
+  const nl = text.indexOf("\n", start);
+  const lineEnd = nl < 0 ? text.length : nl;
+  const line = text.slice(lineStart, lineEnd);
+  if (line.trim() === "") {
+    const open = `::: ${tag}\n`;
+    const block = `${open}\n:::`;
+    return { text: text.slice(0, lineStart) + block + text.slice(lineEnd), cursor: lineStart + open.length };
+  }
+  const kept = line.replace(/\s+\{\.[a-z][a-z0-9-]*\}\s*$/, "").trimEnd();
+  const styled = `${kept} ${tag}`;
+  return { text: text.slice(0, lineStart) + styled + text.slice(lineEnd), cursor: lineStart + styled.length };
+};
+
+/** The style names a stylesheet's rules name (`.name` before a `{`), in order, each once. */
+export const stylesheetNames = (css: string): string[] => {
+  const selectors = css.replace(/\/\*[\s\S]*?(\*\/|$)/g, " ").replace(/\{[^}]*(\}|$)/g, " ");
+  return [...new Set([...selectors.matchAll(/\.([a-z][a-z0-9-]*)/g)].map((m) => m[1]))];
 };
 
 const templates = (org: string) => `${base(org)}/statement-templates`;
@@ -651,8 +739,8 @@ export const fetchTemplates = async (org: string) => json<TemplateList>(await fe
 export const fetchTemplate = async (org: string, id: number) =>
   json<TemplateView>(await fetch(`${templates(org)}/${id}`), "Couldn't load the template.");
 
-/** A new template, or a copy of another. */
-export const createTemplate = async (org: string, body: { name: string; copy_of?: number }) =>
+/** A new template (Forms unless `kind` says otherwise), or a copy of another (of its type). */
+export const createTemplate = async (org: string, body: { name: string; copy_of?: number; kind?: TemplateKind }) =>
   json<TemplateView>(await send("POST", templates(org), body), "Couldn't create the template.");
 
 /** Where a template downloads as a file (`<name>.template.json`, its logo and letterhead in it). */

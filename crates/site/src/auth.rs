@@ -35,6 +35,7 @@ use tokio::sync::RwLock;
 use crate::{
     db::{self, Db},
     params,
+    public_url::PublicUrls,
     subscribe::client_ip,
     AppState,
 };
@@ -66,7 +67,6 @@ pub struct Provider {
     issuer: IssuerUrl,
     client_id: ClientId,
     client_secret: ClientSecret,
-    redirect: RedirectUrl,
     http: reqwest::Client,
     metadata: RwLock<Option<(CoreProviderMetadata, Instant)>>,
 }
@@ -77,18 +77,12 @@ impl Provider {
         issuer: &str,
         client_id: String,
         client_secret: String,
-        public_url: &str,
     ) -> Result<Self, String> {
-        let redirect = format!(
-            "{}/api/auth/callback/{name}",
-            public_url.trim_end_matches('/')
-        );
         Ok(Self {
             name,
             issuer: IssuerUrl::new(issuer.into()).map_err(|e| format!("issuer url: {e}"))?,
             client_id: ClientId::new(client_id),
             client_secret: ClientSecret::new(client_secret),
-            redirect: RedirectUrl::new(redirect).map_err(|e| format!("redirect url: {e}"))?,
             http: reqwest::ClientBuilder::new()
                 // Following redirects opens the client up to SSRF.
                 .redirect(reqwest::redirect::Policy::none())
@@ -99,13 +93,16 @@ impl Provider {
         })
     }
 
-    pub fn redirect_url(&self) -> &str {
-        self.redirect.as_str()
+    /// Where the provider sends the browser back to, on the site at `origin`.
+    pub fn redirect_url(&self, origin: &str) -> String {
+        format!("{origin}/api/auth/callback/{}", self.name)
     }
 
     /// Provider metadata via OIDC discovery, cached. Falls back to stale metadata if a
     /// refresh fails, so a provider blip doesn't break sign-in.
-    async fn client(&self) -> Result<OidcClient, String> {
+    async fn client(&self, redirect: &str) -> Result<OidcClient, String> {
+        let redirect =
+            RedirectUrl::new(redirect.to_owned()).map_err(|e| format!("redirect url: {e}"))?;
         let cached = self.metadata.read().await.clone();
         let meta = match cached {
             Some((meta, at)) if at.elapsed() < METADATA_TTL => meta,
@@ -127,7 +124,7 @@ impl Provider {
             self.client_id.clone(),
             Some(self.client_secret.clone()),
         )
-        .set_redirect_uri(self.redirect.clone()))
+        .set_redirect_uri(redirect))
     }
 }
 
@@ -136,6 +133,8 @@ struct PendingLogin {
     verifier: PkceCodeVerifier,
     nonce: Nonce,
     return_to: String,
+    /// The site address it started on (see `public_url`): the redirect URL is built from it.
+    origin: String,
     started: Instant,
 }
 
@@ -143,18 +142,22 @@ pub struct Auth {
     providers: Vec<Provider>,
     /// Lowercased emails that always get the admin role (ADMIN_EMAILS).
     admin_emails: Vec<String>,
-    /// Set `Secure` on cookies (true when the public URL is https).
-    secure_cookies: bool,
+    /// The site's addresses; None when PUBLIC_URL isn't set (and so no one can sign in).
+    public_urls: Option<PublicUrls>,
     /// In-flight sign-ins keyed by OAuth `state`. Lost on restart; users just retry.
     pending: Mutex<HashMap<String, PendingLogin>>,
 }
 
 impl Auth {
-    pub fn new(providers: Vec<Provider>, admin_emails: Vec<String>, secure_cookies: bool) -> Self {
+    pub fn new(
+        providers: Vec<Provider>,
+        admin_emails: Vec<String>,
+        public_urls: Option<PublicUrls>,
+    ) -> Self {
         Self {
             providers,
             admin_emails,
-            secure_cookies,
+            public_urls,
             pending: Mutex::default(),
         }
     }
@@ -170,8 +173,10 @@ impl Auth {
         self.providers.iter().find(|p| p.name == name)
     }
 
+    /// A cookie for the site at `origin`: `Secure` when that's https.
     fn cookie(
         &self,
+        origin: &str,
         name: &'static str,
         value: String,
         path: &'static str,
@@ -180,7 +185,7 @@ impl Auth {
         Cookie::build((name, value))
             .path(path)
             .http_only(true)
-            .secure(self.secure_cookies)
+            .secure(origin.starts_with("https://"))
             // Lax (not Strict) so the cookie survives the top-level redirect back from the provider.
             .same_site(SameSite::Lax)
             .max_age(max_age)
@@ -236,13 +241,16 @@ async fn login(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(q): Query<LoginQuery>,
+    headers: HeaderMap,
     jar: CookieJar,
 ) -> Response {
     let auth = &state.auth;
-    let Some(provider) = auth.provider(&name) else {
+    let (Some(provider), Some(urls)) = (auth.provider(&name), auth.public_urls.as_ref()) else {
         return login_error("unavailable").into_response();
     };
-    let client = match provider.client().await {
+    // Back to the address the browser is on, so sign-in works from each of them.
+    let origin = urls.for_request(&headers).to_owned();
+    let client = match provider.client(&provider.redirect_url(&origin)).await {
         Ok(c) => c,
         Err(_) => return login_error("provider").into_response(),
     };
@@ -275,6 +283,7 @@ async fn login(
                 verifier,
                 nonce,
                 return_to: safe_return_to(q.return_to.as_deref()),
+                origin: origin.clone(),
                 started: Instant::now(),
             },
         );
@@ -282,6 +291,7 @@ async fn login(
 
     // Binds the callback to this browser (prevents login CSRF).
     let state_cookie = auth.cookie(
+        &origin,
         STATE_COOKIE,
         csrf.secret().clone(),
         STATE_COOKIE_PATH,
@@ -337,7 +347,9 @@ async fn callback(
         return fail(jar, "state");
     };
 
-    let identity = match exchange(provider, code, pending.verifier, &pending.nonce).await {
+    let redirect = provider.redirect_url(&pending.origin);
+    let identity = match exchange(provider, &redirect, code, pending.verifier, &pending.nonce).await
+    {
         Ok(id) => id,
         Err(e) => {
             tracing::error!(provider = %name, error = %e, "sign-in failed");
@@ -361,6 +373,7 @@ async fn callback(
     tracing::info!(%ip, email = ?identity.email, "signed in");
 
     let session_cookie = auth.cookie(
+        &pending.origin,
         SESSION_COOKIE,
         token,
         "/",
@@ -372,11 +385,12 @@ async fn callback(
 /// Swaps the code for tokens and verifies the ID token (signature, issuer, audience, expiry, nonce).
 async fn exchange(
     provider: &Provider,
+    redirect: &str,
     code: String,
     verifier: PkceCodeVerifier,
     nonce: &Nonce,
 ) -> Result<Identity, String> {
-    let client = provider.client().await?;
+    let client = provider.client(redirect).await?;
     let tokens = client
         .exchange_code(AuthorizationCode::new(code))
         .map_err(|e| format!("no token endpoint: {e}"))?

@@ -3,7 +3,8 @@
 //! Signing in to the portal only asks Google for identity. Sheets access is a separate,
 //! optional consent ("Connect Google Sheets") asking for the `spreadsheets` and
 //! `drive.metadata.readonly` scopes. It uses the same OAuth client with its own redirect
-//! URI, `<PUBLIC_URL>/api/statements/google/callback`. Online access only: the access token
+//! URI, `<PUBLIC_URL>/api/statements/google/callback` (on whichever PUBLIC_URL address the
+//! browser is using: see `public_url`). Online access only: the access token
 //! is held in memory for each portal user until it expires (about an hour), never stored and
 //! never sent to the browser. A restart forgets it, and the user connects again.
 //!
@@ -17,7 +18,7 @@ use std::{
 
 use axum::{
     extract::{Path as UrlPath, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
@@ -34,6 +35,7 @@ use statements_core::{
 use crate::{
     api::{bad_request, db_error, error},
     auth::{safe_return_to, CurrentUser},
+    public_url::PublicUrls,
     rbac::{self, Permission},
     statements::{split_rows_of, upload_detail, StoredTransaction},
     AppState,
@@ -59,13 +61,15 @@ struct PendingConnect {
     user_id: i64,
     verifier: String,
     return_to: String,
+    /// Google's redirect back, on the site address it started on (see `public_url`).
+    redirect_uri: String,
     started: Instant,
 }
 
 /// The Sheets connection settings and the connections themselves.
 pub struct SheetsAuth {
     client: OAuthClient,
-    redirect_uri: String,
+    public_urls: PublicUrls,
     agent: ureq::Agent,
     /// By portal user id.
     connections: Mutex<HashMap<i64, Connection>>,
@@ -74,24 +78,31 @@ pub struct SheetsAuth {
 }
 
 impl SheetsAuth {
-    pub fn new(client_id: String, client_secret: String, public_url: &str) -> Self {
+    pub fn new(client_id: String, client_secret: String, public_urls: PublicUrls) -> Self {
         Self {
             client: OAuthClient {
                 client_id,
                 client_secret,
             },
-            redirect_uri: format!(
-                "{}/api/statements/google/callback",
-                public_url.trim_end_matches('/')
-            ),
+            public_urls,
             agent: google::agent(),
             connections: Mutex::default(),
             pending: Mutex::default(),
         }
     }
 
-    pub fn redirect_uri(&self) -> &str {
-        &self.redirect_uri
+    /// Google's redirect back to the site at `origin`.
+    fn redirect_uri(origin: &str) -> String {
+        format!("{origin}/api/statements/google/callback")
+    }
+
+    /// The redirect URIs for every site address (each must be registered with Google).
+    pub fn redirect_uris(&self) -> Vec<String> {
+        self.public_urls
+            .all()
+            .iter()
+            .map(|o| Self::redirect_uri(o))
+            .collect()
     }
 
     /// The user's access token, if they're connected and it hasn't expired.
@@ -180,9 +191,12 @@ async fn connect(
     user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Query(q): Query<ConnectQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let sheets = sheets(&state)?;
     require_statements(&state, &user).await?;
+    // Back to the address the browser is on.
+    let redirect_uri = SheetsAuth::redirect_uri(sheets.public_urls.for_request(&headers));
     let internal = |e: anyhow::Error| {
         tracing::error!(error = %e, "starting Google Sheets consent");
         error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
@@ -204,6 +218,7 @@ async fn connect(
                 user_id: user.id,
                 verifier: verifier.clone(),
                 return_to: safe_return_to(q.return_to.as_deref()),
+                redirect_uri: redirect_uri.clone(),
                 started: Instant::now(),
             },
         );
@@ -217,7 +232,7 @@ async fn connect(
     let url = oauth::authorization_url(
         &sheets.client,
         &AuthRequest {
-            redirect_uri: &sheets.redirect_uri,
+            redirect_uri: &redirect_uri,
             scope: &scope,
             state: &st,
             code_challenge: &pkce_challenge(&verifier),
@@ -265,7 +280,7 @@ async fn callback(
 
     let agent = sheets.agent.clone();
     let client = sheets.client.clone();
-    let redirect = sheets.redirect_uri.clone();
+    let redirect = pending.redirect_uri.clone();
     let exchanged = tokio::task::spawn_blocking(move || {
         oauth::exchange_code(&agent, &client, &code, &pending.verifier, &redirect)
     })
@@ -652,10 +667,17 @@ mod tests {
 
     #[test]
     fn expired_tokens_are_not_handed_out() {
-        let sheets = SheetsAuth::new("id".into(), "secret".into(), "http://localhost:5173/");
+        let sheets = SheetsAuth::new(
+            "id".into(),
+            "secret".into(),
+            PublicUrls::parse("http://localhost:5173/,https://dev.example").unwrap(),
+        );
         assert_eq!(
-            sheets.redirect_uri(),
-            "http://localhost:5173/api/statements/google/callback"
+            sheets.redirect_uris(),
+            [
+                "http://localhost:5173/api/statements/google/callback",
+                "https://dev.example/api/statements/google/callback"
+            ]
         );
         sheets.connections.lock().unwrap().insert(
             1,

@@ -31,7 +31,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use statements_pdf::{
-    AccountInfo, Asset, ColumnKey, DateBasis, Header, LedgerBalances, Letterhead, Line, Options,
+    AccountInfo, Asset, ColumnKey, DateBasis, Header, LedgerBalances, Letterhead, Line,
+    MarkdownSource, Options,
 };
 
 use crate::{
@@ -40,7 +41,7 @@ use crate::{
     documents,
     rbac::{self, Permission},
     statement_accounts::{self, is_iso_date, Account},
-    statement_templates::{self, logo_extension, MAX_LOGO_BYTES},
+    statement_templates::{self, logo_extension, TemplateKind, MAX_LOGO_BYTES},
     statements, AppState,
 };
 
@@ -433,26 +434,32 @@ async fn print(
             logo,
             letterhead,
             balances,
+            markdown: (t.kind == TemplateKind::Markdown).then(|| MarkdownSource {
+                body: t.body.clone(),
+                stylesheet: t.stylesheet.clone(),
+            }),
         },
         &lines,
     );
     let filename = pdf_filename(&account.name, period.as_ref(), &generated);
+    let layout = match t.kind {
+        TemplateKind::Forms => statements_pdf::DEFAULT_TEMPLATE,
+        TemplateKind::Markdown => statements_pdf::MARKDOWN_TEMPLATE,
+    };
     // Typst is CPU-bound: keep it off the async workers.
-    let pdf = tokio::task::spawn_blocking(move || {
-        statements_pdf::render(statements_pdf::DEFAULT_TEMPLATE, &data, assets)
-    })
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "statement PDF task failed");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
-    })?
-    .map_err(|e| {
-        tracing::error!(error = %e, "statement PDF didn't render");
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("The PDF couldn't be made: {e}"),
-        )
-    })?;
+    let pdf = tokio::task::spawn_blocking(move || statements_pdf::render(layout, &data, assets))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "statement PDF task failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
+        })?
+        .map_err(|e| {
+            tracing::error!(error = %e, "statement PDF didn't render");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("The PDF couldn't be made: {e}"),
+            )
+        })?;
 
     // The account remembers the template for next time.
     db::query("UPDATE statement_accounts SET last_template_id = ? WHERE id = ?")

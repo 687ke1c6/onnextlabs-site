@@ -7,6 +7,7 @@ export default defineConfig({
   plugins: [solid(), tailwindcss()],
   resolve: { alias: { "~": path.resolve(__dirname, "src") } },
   server: {
+    allowedHosts: ["dev.onnextlabs.xyz"],
     host: true,
     port: 5173,
     proxy: { "/api": "http://localhost:3000" },

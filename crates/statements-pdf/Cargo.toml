@@ -1,6 +1,6 @@
 [package]
 name = "statements-pdf"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Statement PDFs: a Typst template plus the statement's data, rendered to PDF."
 
@@ -13,6 +13,7 @@ typst = "0.15.1"
 typst-assets = { version = "0.15.1", features = ["fonts"] }
 typst-layout = "0.15.1"
 typst-pdf = "0.15.1"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 typst-render = "0.15.1"

@@ -26,6 +26,9 @@ import {
   fetchTemplates,
   printStatementPdf,
   saveTemplate,
+  stylesheetNames,
+  applyStyle,
+  writeOutTable,
   type TemplateSettings,
 } from "~/lib/statements";
 import { cn, selectValue, settled } from "~/lib/utils";
@@ -58,6 +61,7 @@ const plainBlock = (): BlockStyle => ({
  */
 const blank = (): TemplateSettings => ({
   name: "",
+  kind: "forms",
   title: "",
   subtitle: "",
   blocks: [],
@@ -93,6 +97,8 @@ const blank = (): TemplateSettings => ({
     table_rows_size: 9.5,
   },
   currency_symbol: "",
+  body: "",
+  stylesheet: "",
 });
 
 /** The Text section's rows. */
@@ -272,15 +278,77 @@ function Editor(props: { id: number; state: AccountState }) {
     return l && settled(loaded)?.letterhead_document_id === s.letterhead_document_id ? place(l) : null;
   };
 
-  // ---- variables: inserted where the cursor was in the last text field used ----
-  let target: { el: HTMLInputElement; set: (v: string) => void } | null = null;
-  const track = (set: (v: string) => void) => (e: FocusEvent) => {
-    target = { el: e.currentTarget as HTMLInputElement, set };
+  // A Markdown template: its text and stylesheet stand in for the Text and Field blocks sections.
+  const md = () => s.kind === "markdown";
+  const builtinStyles = () => settled(choices)?.builtin_styles ?? [];
+  const markdownBlocks = () => settled(choices)?.markdown_blocks ?? [];
+  const styleProperties = () => settled(choices)?.style_properties ?? [];
+  /** Every style the text can use: the built-in ones, then the stylesheet's. */
+  const styleNames = createMemo(() => [...new Set([...builtinStyles().map((b) => b.name), ...stylesheetNames(s.stylesheet)])]);
+  let bodyArea: HTMLTextAreaElement | undefined;
+  let stylesheetArea: HTMLTextAreaElement | undefined;
+  /** Style `name`, put in the Markdown text in the form that fits where the cursor is (applyStyle). */
+  const styleText = (name: string) => {
+    const el = bodyArea;
+    if (!el || !editable) return;
+    const { text, cursor } = applyStyle(el.value, el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length, name);
+    setS("body", text);
+    queueMicrotask(() => {
+      el.focus();
+      el.setSelectionRange(cursor, cursor);
+    });
   };
-  const insert = (name: string) => {
+  /** A property, on a line of its own in the stylesheet where the cursor was (else at the end). */
+  const insertProperty = (name: string) => {
+    const el = stylesheetArea;
+    if (!el || !editable) return;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? start;
+    const before = el.value.slice(0, start);
+    const token = `${before === "" || before.endsWith("\n") ? "" : "\n"}  ${name}: `;
+    setS("stylesheet", before + token + el.value.slice(end));
+    queueMicrotask(() => {
+      el.focus();
+      el.setSelectionRange(start + token.length, start + token.length);
+    });
+  };
+
+  // ---- variables: inserted where the cursor was in the last text field used ----
+  let target: { el: HTMLInputElement | HTMLTextAreaElement; set: (v: string) => void } | null = null;
+  const track = (set: (v: string) => void) => (e: FocusEvent) => {
+    target = { el: e.currentTarget as HTMLInputElement | HTMLTextAreaElement, set };
+  };
+  const insert = (name: string) => insertText(`{${name}}`);
+  /** `::: transactions` or `::: summary` written out as the built-in table, to change (writeOutTable). */
+  const writeOut = (block: "transactions" | "summary") => {
+    const el = bodyArea;
+    const c = settled(choices);
+    if (!el || !c || !editable) return;
+    const table = block === "transactions" ? c.transactions_table : c.summary_table;
+    const { text, cursor } = writeOutTable(el.value, block, table, el.selectionStart ?? el.value.length);
+    setS("body", text);
+    queueMicrotask(() => {
+      el.focus();
+      el.setSelectionRange(cursor, cursor);
+    });
+  };
+  /** The variables of each kind of table, for the sidebar. */
+  const tableVariables = () => [
+    { title: "In a ::: transactions table", list: settled(choices)?.transactions_variables ?? [] },
+    { title: "In a ::: summary table", list: settled(choices)?.summary_variables ?? [] },
+  ];
+  /** A `:::` block on a line of its own, in the Markdown text where the cursor was (else at the end). */
+  const insertBlock = (block: string) => {
+    if (!bodyArea || !editable) return;
+    if (target?.el !== bodyArea) target = { el: bodyArea, set: (v) => setS("body", v) };
+    const el = bodyArea;
+    const at = el.selectionStart ?? el.value.length;
+    const before = el.value.slice(0, at);
+    insertText(`${before === "" || before.endsWith("\n") ? "" : "\n"}${block}\n`);
+  };
+  const insertText = (token: string) => {
     if (!target || !editable) return;
     const { el, set } = target;
-    const token = `{${name}}`;
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? start;
     set(el.value.slice(0, start) + token + el.value.slice(end));
@@ -501,6 +569,116 @@ function Editor(props: { id: number; state: AccountState }) {
               </label>
             </Section>
 
+            <Show when={md()}>
+              <Section
+                title="Text"
+                hint={
+                  <>
+                    The whole statement, as Markdown: # headings, **bold**, *italic*, lists and | tables |. A table whose heading row is empty (
+                    <code>| | |</code>) prints its first column as labels and the rest as values. A paragraph, list item or table row whose
+                    variables all come out empty is left out. The blocks, styles and variables on the right go in where the cursor is.
+                    <span class="mt-1.5 block">
+                      A style is always <code>{"{.name}"}</code> (a variable has no dot: <code>{"{account.name}"}</code>). Where it goes says what
+                      it styles:
+                    </span>
+                    <span class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+                      <code>{"Closing balance {.accent}"}</code>
+                      <span>a whole heading, paragraph or table cell: at its end, after a space</span>
+                      <code>{"Paid [in full]{.accent}"}</code>
+                      <span>part of a line: right after the text, in [brackets]</span>
+                      <code>{"::: {.panel}"}</code>
+                      <span>several lines or blocks: on its own line above them, with ::: on its own line below</span>
+                    </span>
+                  </>
+                }
+              >
+                <textarea
+                  ref={bodyArea}
+                  class="min-h-112 w-full resize-y rounded-md border border-input bg-background px-3 py-2 font-mono text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  value={s.body}
+                  spellcheck={false}
+                  aria-label="Template text (Markdown)"
+                  disabled={!editable}
+                  onFocus={track((v) => setS("body", v))}
+                  onInput={(e) => setS("body", e.currentTarget.value)}
+                />
+              </Section>
+
+              <Section
+                title="Styles"
+                hint={
+                  <>
+                    Named looks for the text, in CSS: <code>{".name { property: value; }"}</code>, with the properties on the right. The text
+                    puts things in them with <code>{"{.name}"}</code>. The built-in ones are used without asking
+                    (# headings are in <code>.title</code>, table labels in <code>.label</code>, …); a rule for one changes only the properties it
+                    gives. What a style doesn't give comes from around it, and its box (border, background, padding) is drawn around a block in
+                    it, not a span.
+                  </>
+                }
+              >
+                <textarea
+                  ref={stylesheetArea}
+                  class="min-h-64 w-full resize-y rounded-md border border-input bg-background px-3 py-2 font-mono text-xs leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  value={s.stylesheet}
+                  spellcheck={false}
+                  aria-label="Template styles (CSS)"
+                  disabled={!editable}
+                  onInput={(e) => setS("stylesheet", e.currentTarget.value)}
+                />
+                <details class="mt-2 text-xs">
+                  <summary class="cursor-pointer text-muted-foreground">The built-in styles, as they start</summary>
+                  <pre class="mt-1 overflow-x-auto rounded-md bg-secondary/40 px-3 py-2 font-mono">{settled(choices)?.builtin_css}</pre>
+                </details>
+              </Section>
+
+              <Section
+                title="Tables"
+                hint={
+                  <>
+                    <code>::: transactions</code> and <code>::: summary</code> alone print the built-in tables. Follow either with a Markdown table
+                    of your own, and a line of <code>:::</code> after it, to choose the columns (from the heading row), their alignment (from the{" "}
+                    <code>|---:|</code> row) and the rows. In them, amounts print as figures, without the currency symbol.
+                  </>
+                }
+              >
+                <div class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                  <span class="font-medium">A row with…</span>
+                  <span class="font-medium">prints</span>
+                  <code>{"{row.…}"}</code>
+                  <span>once for each transaction (one such row; in a summary, {"{category.…}"} for each category)</span>
+                  <code>{"{group.…}"}</code>
+                  <span>
+                    just above that row: at the start of each category; just below it: at the end of each (subtotals). With these rows, the
+                    transactions are grouped by category
+                  </span>
+                  <span class="text-muted-foreground">neither</span>
+                  <span>once, above or below all of them (e.g. the opening balance, totals)</span>
+                </div>
+                <p class="mt-2 text-xs text-muted-foreground">
+                  A row whose variables all come out empty is left out, and so is a Balance column when no running balance can print (and a row
+                  whose figures are only in it). A row with only its first cell filled in spans the table. <code>{"| … | {.name}"}</code> after a
+                  row's last <code>|</code> styles the whole row; on the repeating row, several names take turns (
+                  <code>{"{.grid-row .grid-row-alt}"}</code>, as the built-in banding does). Rows without their own style are in the built-in{" "}
+                  <code>.grid-…</code> styles.
+                </p>
+                <Show when={editable}>
+                  <div class="mt-3 flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" onMouseDown={(e) => e.preventDefault()} onClick={() => writeOut("transactions")}>
+                      Write out the transactions table
+                    </Button>
+                    <Button size="sm" variant="outline" onMouseDown={(e) => e.preventDefault()} onClick={() => writeOut("summary")}>
+                      Write out the summary table
+                    </Button>
+                  </div>
+                  <p class="mt-1 text-xs text-muted-foreground">
+                    Puts the built-in table in the text in place of the first <code>::: transactions</code> (or <code>::: summary</code>) standing
+                    alone, else where the cursor is, ready to change.
+                  </p>
+                </Show>
+              </Section>
+            </Show>
+
+            <Show when={!md()}>
             <Section title="Text" hint="Variables work in all of these. The footer is followed by the provenance line and page number.">
               <div class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2">
                 <For each={TEXTS}>
@@ -629,7 +807,9 @@ function Editor(props: { id: number; state: AccountState }) {
                 </Show>
               </div>
             </Section>
+            </Show>
 
+            <Show when={!md()}>
             <Section
               title="Table columns"
               hint="Which columns the transactions table has, in order, and their headings. Amount is signed; Debit and Credit split it into money out and money in."
@@ -831,6 +1011,7 @@ function Editor(props: { id: number; state: AccountState }) {
                 </div>
               </div>
             </Section>
+            </Show>
 
             <Section title="Logo and letterhead">
               <label class="flex flex-col gap-1">
@@ -862,7 +1043,12 @@ function Editor(props: { id: number; state: AccountState }) {
                   </Show>
                 </Show>
               </label>
-              <Show when={s.logo_document_id !== null}>
+              <Show when={s.logo_document_id !== null && md()}>
+                <span class="text-xs text-muted-foreground">
+                  It prints where the text has <code>::: logo</code>, e.g. <code>::: logo right</code> or <code>::: logo left 20</code> (20 mm high).
+                </span>
+              </Show>
+              <Show when={s.logo_document_id !== null && !md()}>
                 {/* Not a <label>: the "Keep its proportions" checkbox below has its own. */}
                 <div class="flex flex-col gap-1">
                   <span class="text-xs text-muted-foreground">Logo position</span>
@@ -1025,8 +1211,78 @@ function Editor(props: { id: number; state: AccountState }) {
             </Section>
           </div>
 
-          <aside class="flex flex-col gap-2 self-start lg:sticky lg:top-16">
-            <h2 class="text-sm font-semibold">Variables</h2>
+          <aside class="flex flex-col gap-2 self-start lg:sticky lg:top-16 lg:max-h-[calc(100vh-5rem)] lg:overflow-y-auto">
+            <Show when={md()}>
+              <h2 class="text-sm font-semibold">Blocks</h2>
+              <p class="text-xs text-muted-foreground">
+                Click one to put it in the text on its own line. <code>::: columns</code>, <code>{"::: {.name}"}</code> and <code>::: footer</code> hold what
+                follows, up to a line of <code>:::</code>.
+              </p>
+              <ul class="flex flex-col gap-1">
+                <For each={markdownBlocks()}>
+                  {(b) => (
+                    <li>
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => insertBlock(b.name)}
+                        title={b.label}
+                        class="w-full rounded-md px-2 py-1 text-left hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+                      >
+                        <code class="text-xs">{b.name}</code>
+                        <span class="block text-xs text-muted-foreground">{b.label}</span>
+                      </button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+              <h2 class="mt-2 text-sm font-semibold">Styles</h2>
+              <p class="text-xs text-muted-foreground">
+                Click one to style what's in the text where the cursor is: selected words, selected lines, the line the cursor is on, or a new
+                block on an empty line.
+              </p>
+              <div class="flex flex-wrap gap-1">
+                <For each={styleNames()}>
+                  {(name) => (
+                    <button
+                      type="button"
+                      disabled={!editable}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => styleText(name)}
+                      title={builtinStyles().find((b) => b.name === name)?.label}
+                      class="rounded-md border border-border px-1.5 py-0.5 hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+                    >
+                      <code class="text-xs">{`{.${name}}`}</code>
+                    </button>
+                  )}
+                </For>
+              </div>
+              <h2 class="mt-2 text-sm font-semibold">CSS properties</h2>
+              <p class="text-xs text-muted-foreground">What the styles can use. Click one to put it in the styles where the cursor is.</p>
+              <ul class="flex flex-col gap-1">
+                <For each={styleProperties()}>
+                  {(p) => (
+                    <li>
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => insertProperty(p.name)}
+                        class="w-full rounded-md px-2 py-1 text-left hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+                      >
+                        <code class="text-xs">{p.name}</code>
+                        <span class="block text-xs text-muted-foreground">{p.label}</span>
+                      </button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+              <h2 class="mt-2 text-sm font-semibold">Variables</h2>
+            </Show>
+            <Show when={!md()}>
+              <h2 class="text-sm font-semibold">Variables</h2>
+            </Show>
             <p class="text-xs text-muted-foreground">
               Click one to put it where the cursor is in a text field. Type <code>{"{{"}</code> for a brace.
             </p>
@@ -1050,6 +1306,34 @@ function Editor(props: { id: number; state: AccountState }) {
                 )}
               </For>
             </ul>
+            <Show when={md()}>
+              <For each={tableVariables()}>
+                {(group) => (
+                  <>
+                    <h2 class="mt-2 text-sm font-semibold">{group.title}</h2>
+                    <ul class="flex flex-col gap-1">
+                      <For each={group.list}>
+                        {(v) => (
+                          <li>
+                            <button
+                              type="button"
+                              disabled={!editable}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => insert(v.name)}
+                              title={v.label}
+                              class="w-full rounded-md px-2 py-1 text-left hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+                            >
+                              <code class="text-xs">{`{${v.name}}`}</code>
+                              <span class="block text-xs text-muted-foreground">{v.label}</span>
+                            </button>
+                          </li>
+                        )}
+                      </For>
+                    </ul>
+                  </>
+                )}
+              </For>
+            </Show>
           </aside>
         </div>
       </Show>
