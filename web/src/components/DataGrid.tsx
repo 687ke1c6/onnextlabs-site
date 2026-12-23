@@ -38,6 +38,7 @@ import {
   gridUnmounted,
   DENSITIES,
   type Density,
+  GridDensity,
   rememberedDensity,
   setWideGrids,
   wideGridMounted,
@@ -498,145 +499,147 @@ export function DataGrid<T>(props: {
 
       {/* Table */}
       <div ref={scroller} class="min-h-0 flex-1 overflow-auto rounded-xl border border-border">
-        <table
-          class={cn(
-            "w-full min-w-[44rem]",
-            compact() && "table-fixed",
-            // Condensed: everything in a cell at 11px, including bits that set their own size
-            // (type pills, dropdowns), and shorter dropdowns.
-            condensed() ? "text-[11px] [&_td_*]:text-[11px]! [&_td_select]:h-[18px]! [&_td_select]:py-0!" : "text-sm",
-          )}
-        >
-          {/* Pinned while the rows scroll; opaque so rows don't show through. */}
-          <thead ref={head} class="sticky top-0 z-10 bg-background text-left text-xs text-muted-foreground shadow-[inset_0_-1px_0_var(--color-border)]">
-            <For each={table.getHeaderGroups()}>
-              {(group) => (
-                <tr class="bg-secondary/30">
-                  <For each={group.headers}>
-                    {(h) => {
-                      const m = meta<T>(h.column.columnDef.meta);
-                      const sorted = () => h.column.getIsSorted();
-                      return (
-                        <th
-                          class={cn(condensed() ? "px-3 py-1" : "px-4 py-2", "font-medium", m.width, m.align === "right" && "text-right")}
-                          aria-sort={sortable() ? (sorted() === "asc" ? "ascending" : sorted() === "desc" ? "descending" : "none") : undefined}
-                        >
-                          <Show
-                            when={sortable()}
-                            fallback={
-                              // Not sorting: the header is its filter (when it has one), or just its name.
-                              <Show
-                                when={m.pick}
-                                fallback={<span>{flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}</span>}
-                              >
-                                {(pick) => (
-                                  <HeaderFilter
-                                    name={m.label ?? String(h.column.columnDef.header)}
-                                    options={pick().options(props.rows)}
-                                    emptyLabel={pick().emptyLabel}
-                                    value={api.filterValue<string[]>(h.column.id, [])}
-                                    onChange={(v) => api.setFilter(h.column.id, v.length ? v : undefined)}
-                                    label={flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}
-                                  />
-                                )}
-                              </Show>
-                            }
+        <GridDensity.Provider value={density}>
+          <table
+            class={cn(
+              "w-full min-w-[44rem]",
+              compact() && "table-fixed",
+              // Condensed: everything in a cell at 11px, including bits that set their own size
+              // (type pills, dropdowns), and shorter dropdowns.
+              condensed() ? "text-[11px] [&_td_*]:text-[11px]! [&_td_select]:h-[18px]! [&_td_select]:py-0!" : "text-sm",
+            )}
+          >
+            {/* Pinned while the rows scroll; opaque so rows don't show through. */}
+            <thead ref={head} class="sticky top-0 z-10 bg-background text-left text-xs text-muted-foreground shadow-[inset_0_-1px_0_var(--color-border)]">
+              <For each={table.getHeaderGroups()}>
+                {(group) => (
+                  <tr class="bg-secondary/30">
+                    <For each={group.headers}>
+                      {(h) => {
+                        const m = meta<T>(h.column.columnDef.meta);
+                        const sorted = () => h.column.getIsSorted();
+                        return (
+                          <th
+                            class={cn(condensed() ? "px-3 py-1" : "px-4 py-2", "font-medium", m.width, m.align === "right" && "text-right")}
+                            aria-sort={sortable() ? (sorted() === "asc" ? "ascending" : sorted() === "desc" ? "descending" : "none") : undefined}
                           >
-                            <div class={cn("inline-flex items-center gap-1", m.align === "right" && "flex-row-reverse")}>
-                              <button
-                                type="button"
-                                onClick={h.column.getToggleSortingHandler()}
-                                title="Sort (shift-click to sort by more than one column)"
-                                class={cn(
-                                  "inline-flex items-center gap-1 rounded hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                                  sorted() && "text-foreground",
-                                )}
-                              >
-                                {flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}
-                                <SortIcon dir={sorted()} index={h.column.getSortIndex()} multi={sorting().length > 1} />
-                              </button>
-                              <Show when={m.pick}>
-                                {(pick) => (
-                                  <HeaderFilter
-                                    name={m.label ?? String(h.column.columnDef.header)}
-                                    options={pick().options(props.rows)}
-                                    emptyLabel={pick().emptyLabel}
-                                    value={api.filterValue<string[]>(h.column.id, [])}
-                                    onChange={(v) => api.setFilter(h.column.id, v.length ? v : undefined)}
-                                  />
-                                )}
-                              </Show>
+                            <Show
+                              when={sortable()}
+                              fallback={
+                                // Not sorting: the header is its filter (when it has one), or just its name.
+                                <Show
+                                  when={m.pick}
+                                  fallback={<span>{flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}</span>}
+                                >
+                                  {(pick) => (
+                                    <HeaderFilter
+                                      name={m.label ?? String(h.column.columnDef.header)}
+                                      options={pick().options(props.rows)}
+                                      emptyLabel={pick().emptyLabel}
+                                      value={api.filterValue<string[]>(h.column.id, [])}
+                                      onChange={(v) => api.setFilter(h.column.id, v.length ? v : undefined)}
+                                      label={flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}
+                                    />
+                                  )}
+                                </Show>
+                              }
+                            >
+                              <div class={cn("inline-flex items-center gap-1", m.align === "right" && "flex-row-reverse")}>
+                                <button
+                                  type="button"
+                                  onClick={h.column.getToggleSortingHandler()}
+                                  title="Sort (shift-click to sort by more than one column)"
+                                  class={cn(
+                                    "inline-flex items-center gap-1 rounded hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                    sorted() && "text-foreground",
+                                  )}
+                                >
+                                  {flexRender(h.column.columnDef.header, h.getContext()) as JSX.Element}
+                                  <SortIcon dir={sorted()} index={h.column.getSortIndex()} multi={sorting().length > 1} />
+                                </button>
+                                <Show when={m.pick}>
+                                  {(pick) => (
+                                    <HeaderFilter
+                                      name={m.label ?? String(h.column.columnDef.header)}
+                                      options={pick().options(props.rows)}
+                                      emptyLabel={pick().emptyLabel}
+                                      value={api.filterValue<string[]>(h.column.id, [])}
+                                      onChange={(v) => api.setFilter(h.column.id, v.length ? v : undefined)}
+                                    />
+                                  )}
+                                </Show>
+                              </div>
+                            </Show>
+                          </th>
+                        );
+                      }}
+                    </For>
+                  </tr>
+                )}
+              </For>
+            </thead>
+            <tbody ref={body}>
+              <For
+                each={pageRows()}
+                fallback={
+                  <tr>
+                    <td colspan={table.getVisibleLeafColumns().length} class="px-4 py-10 text-center text-muted-foreground">
+                      Nothing matches.{" "}
+                      <button type="button" class="underline hover:text-foreground" onClick={clearAll}>
+                        Clear the filters
+                      </button>
+                    </td>
+                  </tr>
+                }
+              >
+                {(row, i) => (
+                  <tr
+                    data-row={i()}
+                    class={cn(
+                      "border-b border-border last:border-0",
+                      isRowSelected(row.original)
+                        ? "bg-sky-500/15 hover:bg-sky-500/20 dark:bg-sky-400/20 dark:hover:bg-sky-400/25"
+                        : props.isSelected?.(row.original)
+                        ? "bg-accent/60"
+                        : (props.rowClass?.(row.original) ?? (banded().has(row.id) ? "bg-secondary hover:bg-accent" : "hover:bg-accent/30")),
+                      props.onRowClick && "cursor-pointer",
+                    )}
+                    onMouseDown={(e) => startDrag(e, i())}
+                    onClick={(e) => {
+                      // Controls in a cell (a type dropdown, a link) do their own thing.
+                      if (isControl(e.target)) return;
+                      // A drag that came back to its first row selected rows: that's not a click.
+                      if (dragged) return;
+                      const several = selectedRows().length > 1 && isRowSelected(row.original);
+                      if (!several) clearSelection();
+                      props.onRowClick?.(row.original, several ? selectedRows() : []);
+                    }}
+                  >
+                    <For each={row.getVisibleCells()}>
+                      {(cell) => (
+                        <td
+                          class={cn(
+                            "align-top",
+                            condensed() ? "px-3 py-0.5" : compact() ? "px-4 py-1.5" : "px-4 py-2",
+                            meta<T>(cell.column.columnDef.meta).align === "right" && "text-right",
+                          )}
+                          // Compact cuts long text off; hovering shows all of it.
+                          title={compact() && typeof cell.getValue() === "string" ? (cell.getValue() as string) : undefined}
+                        >
+                          <Show when={compact()} fallback={flexRender(cell.column.columnDef.cell, cell.getContext()) as JSX.Element}>
+                            <div class="truncate [&_*]:whitespace-nowrap!">
+                              {flexRender(cell.column.columnDef.cell, cell.getContext()) as JSX.Element}
                             </div>
                           </Show>
-                        </th>
-                      );
-                    }}
-                  </For>
-                </tr>
-              )}
-            </For>
-          </thead>
-          <tbody ref={body}>
-            <For
-              each={pageRows()}
-              fallback={
-                <tr>
-                  <td colspan={table.getVisibleLeafColumns().length} class="px-4 py-10 text-center text-muted-foreground">
-                    Nothing matches.{" "}
-                    <button type="button" class="underline hover:text-foreground" onClick={clearAll}>
-                      Clear the filters
-                    </button>
-                  </td>
-                </tr>
-              }
-            >
-              {(row, i) => (
-                <tr
-                  data-row={i()}
-                  class={cn(
-                    "border-b border-border last:border-0",
-                    isRowSelected(row.original)
-                      ? "bg-sky-500/15 hover:bg-sky-500/20 dark:bg-sky-400/20 dark:hover:bg-sky-400/25"
-                      : props.isSelected?.(row.original)
-                      ? "bg-accent/60"
-                      : (props.rowClass?.(row.original) ?? (banded().has(row.id) ? "bg-secondary hover:bg-accent" : "hover:bg-accent/30")),
-                    props.onRowClick && "cursor-pointer",
-                  )}
-                  onMouseDown={(e) => startDrag(e, i())}
-                  onClick={(e) => {
-                    // Controls in a cell (a type dropdown, a link) do their own thing.
-                    if (isControl(e.target)) return;
-                    // A drag that came back to its first row selected rows: that's not a click.
-                    if (dragged) return;
-                    const several = selectedRows().length > 1 && isRowSelected(row.original);
-                    if (!several) clearSelection();
-                    props.onRowClick?.(row.original, several ? selectedRows() : []);
-                  }}
-                >
-                  <For each={row.getVisibleCells()}>
-                    {(cell) => (
-                      <td
-                        class={cn(
-                          "align-top",
-                          condensed() ? "px-3 py-0.5" : compact() ? "px-4 py-1.5" : "px-4 py-2",
-                          meta<T>(cell.column.columnDef.meta).align === "right" && "text-right",
-                        )}
-                        // Compact cuts long text off; hovering shows all of it.
-                        title={compact() && typeof cell.getValue() === "string" ? (cell.getValue() as string) : undefined}
-                      >
-                        <Show when={compact()} fallback={flexRender(cell.column.columnDef.cell, cell.getContext()) as JSX.Element}>
-                          <div class="truncate [&_*]:whitespace-nowrap!">
-                            {flexRender(cell.column.columnDef.cell, cell.getContext()) as JSX.Element}
-                          </div>
-                        </Show>
-                      </td>
-                    )}
-                  </For>
-                </tr>
-              )}
-            </For>
-          </tbody>
-        </table>
+                        </td>
+                      )}
+                    </For>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </GridDensity.Provider>
       </div>
 
       {/* Status bar: what's shown (and its sum when filtering), paging, view switches. It sticks

@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { type Accessor, createContext, createSignal, useContext } from "solid-js";
 
 /** A boolean preference remembered in this browser. */
 function remembered(key: string, initial: boolean) {
@@ -27,6 +27,10 @@ function remembered(key: string, initial: boolean) {
  */
 export type Density = "normal" | "compact" | "condensed";
 export const DENSITIES: Density[] = ["normal", "compact", "condensed"];
+
+/** The density of the grid a cell is in, for cell content that sizes itself ("normal" outside a grid). */
+export const GridDensity = createContext<Accessor<Density>>((): Density => "normal");
+export const useGridDensity = () => useContext(GridDensity);
 
 /**
  * One grid's density, remembered in this browser under `<storageKey>-density`. Until that grid has

@@ -4,6 +4,7 @@ import Plus from "lucide-solid/icons/plus";
 import Tag from "lucide-solid/icons/tag";
 import X from "lucide-solid/icons/x";
 import { cn } from "~/lib/utils";
+import { useGridDensity } from "~/lib/view";
 
 /** The same label always gets the same hue, so labels are easy to tell apart at a glance. */
 function hue(name: string) {
@@ -15,10 +16,13 @@ function hue(name: string) {
 /** One label as a pill; with `onRemove`, a × takes it off. */
 export function LabelPill(props: { name: string; onRemove?: () => void; disabled?: boolean; class?: string }) {
   const h = () => hue(props.name);
+  const density = useGridDensity();
   return (
     <span
       class={cn(
-        "inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium leading-4",
+        "inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-full border font-medium",
+        // In a grid, as tight as its rows: compact keeps to one line, condensed also shrinks.
+        { normal: "px-2 py-0.5 text-xs leading-4", compact: "px-2 py-0 text-xs leading-4", condensed: "px-1.5 py-0 text-[11px] leading-[13px]" }[density()],
         props.onRemove && "pr-1",
         props.class,
       )}
@@ -49,11 +53,15 @@ export function LabelPill(props: { name: string; onRemove?: () => void; disabled
 
 /** A row's labels as pills (— without any); past `max`, the rest as "+N". */
 export function LabelPills(props: { labels: string[]; max?: number; wrap?: boolean }) {
+  const density = useGridDensity();
   const shown = () => (props.max ? props.labels.slice(0, props.max) : props.labels);
   const more = () => props.labels.length - shown().length;
   return (
     <Show when={props.labels.length > 0} fallback={<span class="text-muted-foreground/50">—</span>}>
-      <span class={cn("inline-flex min-w-0 items-center gap-1", props.wrap ? "flex-wrap" : "overflow-hidden")} title={props.labels.join(", ")}>
+      <span
+        class={cn("inline-flex min-w-0 items-center", density() === "condensed" ? "gap-0.5" : "gap-1", props.wrap ? "flex-wrap" : "overflow-hidden")}
+        title={props.labels.join(", ")}
+      >
         <For each={shown()}>{(l) => <LabelPill name={l} />}</For>
         <Show when={more() > 0}>
           <span class="shrink-0 text-xs text-muted-foreground">+{more()}</span>
@@ -242,6 +250,7 @@ export function LabelsCell(props: {
 }) {
   const [at, setAt] = createSignal<{ top: number; left: number; width: number } | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const density = useGridDensity();
   let anchor!: HTMLButtonElement;
   const openPicker = (e: MouseEvent) => {
     e.stopPropagation();
@@ -270,7 +279,11 @@ export function LabelsCell(props: {
         onClick={openPicker}
         aria-label={props.labels.length ? `Labels: ${props.labels.join(", ")}. Change them` : "Add labels"}
         title={props.labels.length ? props.labels.join(", ") : "Add labels"}
-        class="group flex min-h-7 w-full min-w-0 items-center gap-1 rounded px-1 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        class={cn(
+          "group flex w-full min-w-0 items-center gap-1 rounded px-1 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          // No taller than a row of text at the grid's density.
+          { normal: "min-h-7", compact: "min-h-5", condensed: "min-h-0" }[density()],
+        )}
       >
         <Show
           when={props.labels.length > 0}
